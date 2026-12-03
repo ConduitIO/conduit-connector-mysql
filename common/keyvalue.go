@@ -237,9 +237,10 @@ type keyPair struct {
 	LastRead    json.RawMessage `json:"last_read"`
 	SnapshotEnd json.RawMessage `json:"snapshot_end"`
 	KeyType     string          `json:"key_type,omitempty"`
+	ColumnType  string          `json:"column_type,omitempty"`
 }
 
-func encodeKeyPair(lastRead, snapshotEnd any, keyType string) (keyPair, error) {
+func encodeKeyPair(lastRead, snapshotEnd any, keyType, columnType string) (keyPair, error) {
 	lr, err := encodeKeyValue(lastRead)
 	if err != nil {
 		return keyPair{}, err
@@ -248,7 +249,7 @@ func encodeKeyPair(lastRead, snapshotEnd any, keyType string) (keyPair, error) {
 	if err != nil {
 		return keyPair{}, err
 	}
-	return keyPair{LastRead: lr, SnapshotEnd: se, KeyType: keyType}, nil
+	return keyPair{LastRead: lr, SnapshotEnd: se, KeyType: keyType, ColumnType: columnType}, nil
 }
 
 func decodeKeyPair(p keyPair) (lastRead, snapshotEnd any, err error) {
@@ -263,7 +264,7 @@ func decodeKeyPair(p keyPair) (lastRead, snapshotEnd any, err error) {
 
 // MarshalJSON writes the keys type-exactly.
 func (p TablePositionSingleKey) MarshalJSON() ([]byte, error) {
-	pair, err := encodeKeyPair(p.LastRead, p.SnapshotEnd, p.KeyType)
+	pair, err := encodeKeyPair(p.LastRead, p.SnapshotEnd, p.KeyType, p.ColumnType)
 	if err != nil {
 		return nil, err
 	}
@@ -280,13 +281,13 @@ func (p *TablePositionSingleKey) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	p.LastRead, p.SnapshotEnd, p.KeyType = lr, se, pair.KeyType
+	p.LastRead, p.SnapshotEnd, p.KeyType, p.ColumnType = lr, se, pair.KeyType, pair.ColumnType
 	return nil
 }
 
 // MarshalJSON writes the keys type-exactly.
 func (p TablePositionMultipleKeyItem) MarshalJSON() ([]byte, error) {
-	pair, err := encodeKeyPair(p.LastRead, p.SnapshotEnd, p.KeyType)
+	pair, err := encodeKeyPair(p.LastRead, p.SnapshotEnd, p.KeyType, p.ColumnType)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +310,7 @@ func (p *TablePositionMultipleKeyItem) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	p.KeyName, p.LastRead, p.SnapshotEnd, p.KeyType = aux.KeyName, lr, se, aux.KeyType
+	p.KeyName, p.LastRead, p.SnapshotEnd, p.KeyType, p.ColumnType = aux.KeyName, lr, se, aux.KeyType, aux.ColumnType
 	return nil
 }
 
