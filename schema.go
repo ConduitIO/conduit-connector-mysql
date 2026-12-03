@@ -127,8 +127,7 @@ type avroNamedType struct {
 	// information_schema; a NOT NULL column stays bare.
 	nullable bool
 
-	// precision and scale of a DECIMAL column. scale is what a decimal read from
-	// the binlog is printed with, so that it matches the snapshot's text.
+	// precision and scale of a DECIMAL column, for the mysql.type field property.
 	precision, scale int
 
 	// enumValues and setValues are the members of an ENUM or SET column, from the
@@ -702,9 +701,10 @@ func (s *schemaMapper) outOfRange(ctx context.Context, t *avroNamedType, v any) 
 // formatDecimal carries a DECIMAL or NUMERIC value: the exact decimal text under
 // types.decimal=string, a double otherwise.
 //
-// A snapshot's driver returns the digits as bytes; canal returns a decimal (it is
-// configured with UseDecimal, see common.buildCanalConfig), printed with the
-// column's scale so that both paths give the same text for the same row.
+// A snapshot's driver returns the digits as bytes; go-mysql returns a DECIMAL
+// column of a binlog row as its exact text with the column's scale (UseDecimal is
+// off, see common.buildCanalConfig), so both paths give the same text for the same
+// row.
 //
 // Invariant 6: a float is refused where the text is wanted. The binlog parser of a
 // compressed transaction can hand a DECIMAL over as a float64 (go-mysql decodes
@@ -719,8 +719,6 @@ func (s *schemaMapper) formatDecimal(column string, t *avroNamedType, value any)
 			return string(v), nil
 		case string:
 			return v, nil
-		case interface{ StringFixed(int32) string }:
-			return v.StringFixed(int32(t.scale)), nil //nolint:gosec // scale is at most 30
 		default:
 			return nil, newError(ErrLossyDecimal, CodeLossyDecimal, "tables",
 				"turn off binlog_transaction_compression for the writing sessions, or exclude the table, until the "+

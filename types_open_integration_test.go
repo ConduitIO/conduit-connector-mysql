@@ -316,7 +316,8 @@ func TestSource_BinlogSettings(t *testing.T) {
 			is.True(strings.Contains(coded.Message, tc.value) && strings.Contains(coded.Fix, "SET PERSIST"))
 
 			logCtx, logs := capturedLogContext()
-			src, err := openSource(logCtx, is, cfg("legacy"), nil) // N: a warning //nolint:contextcheck // a capture context
+			//nolint:contextcheck // a capture context
+			src, err := openSource(logCtx, is, cfg("legacy"), nil) // N: a warning
 			if tc.code == CodeBinlogFormat {
 				// canal itself refuses a binlog that is not ROW, after the warning.
 				is.True(err != nil)

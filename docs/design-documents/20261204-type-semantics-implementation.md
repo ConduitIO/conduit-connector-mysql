@@ -55,12 +55,27 @@ its number again, `StrictPositionVersion` follows it (it is one constant).
   absence of the coverage warnings; `requireOverflowHalt` accepts `mysql.types.unsigned_overflow_legacy_snapshot`
   where the design gives legacy-in-snapshot-phase its own code.
 
-## Not done here
+## JSON columns, ENUM/SET labels
 
-Two items of the design's test plan need other repositories and are not in this PR: the **processor path** (a
-schema-attached record through a builtin processor, in `ConduitIO/conduit`) and the **Postgres destination case**
-(`conduit-connector-postgres`). The MySQL destination round trip is here. The migrate harness (#3506) pins the
-legacy shapes and is updated in the conduit PR that bumps the built-in connector.
+- **`UseDecimal` stays off.** The first version of this change switched it on to get exact DECIMAL columns in CDC.
+  go-mysql returns a DECIMAL column as its exact text with the column's scale when it is off (the lossy step in the base
+  was the connector's `ParseFloat`), so it was never needed, and with it on the JSON binary decoder turns a JSON DECIMAL
+  into a `decimal.Decimal` too, which changed a JSON column's text in CDC in both modes (`{"a":"1.50"}` became
+  `{"a":"1.5"}`; review of #265). `TestSource_JSONColumnText` pins the text in legacy and in strict.
+- **JSON is not changed by the type semantics in either mode** (the design lists JSON as unchanged on purpose). The
+  snapshot delivers MySQL's text (`{"a": 1.50, "b": 2.5}`) and CDC re-marshals the decoded document and quotes its numbers
+  (`{"a":"1.50","b":"2.5"}`): a pre-existing disagreement between the paths, tracked as
+  ConduitIO/conduit-connector-mysql#267 and kept as an expected failure in the same test.
+- **ENUM and SET as labels in CDC** is not gated by `types.mode`. On the base, CDC delivered `int64` for a column whose
+  registered Avro type is `string`, which the encoding middleware rejects, so those pipelines halted and nothing wrong
+  reached a destination; both paths now deliver the label.
+
+## Not done here, tracked
+
+Two items of the design's test plan need other repositories: the **processor path**
+(ConduitIO/conduit#3524) and the **Postgres destination case** (ConduitIO/conduit-connector-postgres#497). The MySQL
+destination round trip is here. The migrate harness (#3506) pins the legacy shapes and is updated in the conduit PR that
+bumps the built-in connector.
 
 ## Failure modes
 
