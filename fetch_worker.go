@@ -210,9 +210,21 @@ func (w *fetchWorkerSingleKey) run(ctx context.Context) (err error) {
 		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal, w.defs); err != nil {
 			return err
 		}
+		if testHookBeforeChunkSelect != nil {
+			testHookBeforeChunkSelect()
+		}
 		rowsChunk, err := w.selectRowsChunk(ctx, chunkStart, discardFirst)
 		if err != nil {
 			return fmt.Errorf("failed to select rows chunk: %w", err)
+		}
+		// Invariant 3: check again after the SELECT, before any row is handed on. An
+		// ALTER that committed between the check above and the SELECT paged and
+		// numbered this chunk under the new definition while the positions below
+		// would be stamped with the old one: the next resume would seek a number
+		// taken under one definition in the other, and skip rows with no error.
+		// The chunk is discarded.
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal, w.defs); err != nil {
+			return err
 		}
 		if err := errFirstChunkEmpty(w.config.table, len(rowsChunk.rows), discardFirst); err != nil {
 			return err
@@ -563,9 +575,16 @@ func (w *fetchWorkerMultipleKey) run(ctx context.Context) error {
 		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal, w.defs); err != nil {
 			return err
 		}
+		if testHookBeforeChunkSelect != nil {
+			testHookBeforeChunkSelect()
+		}
 		rowsChunk, err := w.selectRowsChunk(ctx, tx, chunkStart, discardFirst)
 		if err != nil {
 			return fmt.Errorf("failed to select rows chunk: %w", err)
+		}
+		// Check again after the SELECT: see fetchWorkerSingleKey.run.
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal, w.defs); err != nil {
+			return err
 		}
 		if err := errFirstChunkEmpty(w.config.table, len(rowsChunk.rows), discardFirst); err != nil {
 			return err

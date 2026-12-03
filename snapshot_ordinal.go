@@ -96,6 +96,11 @@ func keyColumnDefinitions(
 	return out, nil
 }
 
+// testHookBeforeChunkSelect is called by the fetch workers after the definition
+// check and before the chunk's SELECT, so a test can land an ALTER exactly there.
+// nil outside tests.
+var testHookBeforeChunkSelect func()
+
 // checkKeyDefinitions fails when an ordinal key column's definition is not the
 // one the saved number was taken under. saved is the definition recorded in the
 // position; "" means a position that did not record one.

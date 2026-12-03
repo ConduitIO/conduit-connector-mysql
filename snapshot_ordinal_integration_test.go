@@ -329,3 +329,57 @@ func openSnapshotSource(ctx context.Context, is *is.I, cfg map[string]string, po
 	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, source.Config(), Connector.NewSpecification().SourceParams))
 	return source, source.Open(ctx, pos)
 }
+
+// Regression for the second review of #263: the definition check ran before the
+// chunk's SELECT, so an ALTER committed between the two paged and numbered the
+// chunk under the new definition, stamped its positions with the old one, and a
+// resume after restoring the definition skipped rows. The hook lands the ALTER
+// exactly between the check and the SELECT; the chunk must be discarded.
+func TestSnapshotResume_EnumRedefinedBetweenCheckAndSelect(t *testing.T) {
+	for name, composite := range map[string]bool{"single key": false, "composite key": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testutils.TestContext(t)
+			is := is.New(t)
+			db := testutils.NewDB(t)
+
+			const table = "kt_enum_race"
+			is.NoErr(db.Exec("DROP TABLE IF EXISTS " + table).Error)
+			if composite {
+				is.NoErr(db.Exec("CREATE TABLE " + table + " (k ENUM('a','b','c','d') NOT NULL, n INT NOT NULL, v INT NOT NULL, PRIMARY KEY (k, n))").Error)
+				is.NoErr(db.Exec("INSERT INTO " + table + " VALUES ('a',1,1),('b',1,2),('c',1,3),('d',1,4)").Error)
+			} else {
+				is.NoErr(db.Exec("CREATE TABLE " + table + " (k ENUM('a','b','c','d') NOT NULL PRIMARY KEY, v INT NOT NULL)").Error)
+				is.NoErr(db.Exec("INSERT INTO " + table + " VALUES ('a',1),('b',2),('c',3),('d',4)").Error)
+			}
+			t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS " + table) })
+
+			calls := 0
+			testHookBeforeChunkSelect = func() {
+				calls++
+				if calls == 1 { // the first chunk: after its check, before its SELECT
+					is.NoErr(db.Exec("ALTER TABLE " + table + " MODIFY k ENUM('d','c','b','a') NOT NULL").Error)
+				}
+			}
+			t.Cleanup(func() { testHookBeforeChunkSelect = nil })
+
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			source := testSourceOpen(runCtx, is, map[string]string{"tables": "^" + table + "$", "snapshot.fetchSize": "2"}, nil)
+			t.Cleanup(func() { teardownForCleanup(source) })
+
+			var delivered int
+			var err error
+			for i := 0; i < 6 && err == nil; i++ {
+				readCtx, c := context.WithTimeout(ctx, 20*time.Second)
+				var got []opencdc.Record
+				got, err = source.ReadN(readCtx, 1)
+				c()
+				delivered += len(got)
+			}
+			var coded *Error
+			is.True(errors.As(err, &coded))
+			is.Equal(coded.Code, CodeKeyDefinitionChanged)
+			is.Equal(delivered, 0) // the chunk read under the new definition was discarded
+		})
+	}
+}

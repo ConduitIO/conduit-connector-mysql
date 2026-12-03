@@ -42,7 +42,7 @@ wrote must not skip rows; the fix must work for composite keys and for `tableCon
   `column_type` (`information_schema` `COLUMN_TYPE`, for example `enum('a','b','c','d')`) for each ordinal key, and
   a resume whose current definition differs stops with `mysql.snapshot.key_definition_changed` (fail closed, not a
   restart: the operator chose to change a key under a running snapshot and decides). The same check runs before
-  every chunk, so a redefinition while the snapshot runs stops it at the next chunk. A position that records no
+  every chunk, before the SELECT and again after it before any row is handed on, so a redefinition while the snapshot runs stops it, and an ALTER that lands between the first check and the SELECT cannot leave a chunk paged under the new definition and stamped with the old (review of #263: the next resume would then seek a number taken under one definition in the other, and skip rows). A position that records no
   definition for a number fails the same way. Guard `key-definition-bound`.
 - A saved position that holds a label or bytes for such a column cannot seek by number. `checkKeyClass` already
   restarts a table whose saved key does not fit the column (duplicates, never a gap); for these classes it now
