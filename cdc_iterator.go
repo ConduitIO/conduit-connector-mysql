@@ -71,6 +71,11 @@ type cdcIteratorConfig struct {
 	// coverage is stamped on every CDC record's position; see
 	// common.TableCoverage.
 	coverage *common.TableCoverage
+
+	// serverUUID is @@server_uuid of the server being read, stamped on every
+	// CDC position and checked again whenever the binlog stream connects. Empty
+	// when the server has none.
+	serverUUID string
 }
 
 func newCdcIterator(ctx context.Context, config cdcIteratorConfig) (*cdcIterator, error) {
@@ -104,6 +109,7 @@ func (c *cdcIterator) obtainStartPosition() error {
 			Name: masterPos.Name,
 			Pos:  masterPos.Pos,
 		},
+		ServerUUID: c.config.serverUUID,
 	}
 
 	return nil
@@ -130,6 +136,10 @@ func (c *cdcIterator) start(ctx context.Context) error {
 		tables,
 		c.config.coverage,
 	)
+	eventHandler.serverUUID = c.config.serverUUID
+	eventHandler.uuidOf = func(ctx context.Context) (string, error) {
+		return common.GetServerUUID(ctx, c.config.db)
+	}
 
 	// Set the handler before the goroutine starts: canal.Close reads it, so a
 	// Close racing a not-yet-scheduled goroutine was a data race.
@@ -169,6 +179,7 @@ func (c *cdcIterator) getStartPosition() (common.CdcPosition, error) {
 			Name: masterPos.Name,
 			Pos:  masterPos.Pos,
 		},
+		ServerUUID: c.config.serverUUID,
 	}, nil
 }
 
@@ -340,6 +351,12 @@ type cdcEventHandler struct {
 
 	tablePrimaryKeys common.TableKeys
 	coverage         *common.TableCoverage
+
+	// serverUUID binds the handler to the server its positions were read from;
+	// see OnRotate. uuidOf reads the server's current one, nil in tests that
+	// do not exercise it.
+	serverUUID string
+	uuidOf     func(context.Context) (string, error)
 
 	onRowsChange onRowChangeFn
 
@@ -545,6 +562,7 @@ func (h *cdcEventHandler) buildRecords(
 			// second resume skips exactly the rows already delivered.
 			Index:         firstIndex + i,
 			TableCoverage: h.coverage,
+			ServerUUID:    h.serverUUID,
 		}.ToSDKPosition()
 
 		// Every record owns its metadata. The SDK middleware writes schema
@@ -880,6 +898,17 @@ func (h *cdcEventHandler) OnPosSynced(header *replication.EventHeader, pos mysql
 	}
 	h.replayPoint, h.compressedSeen = at, 0
 	return nil
+}
+
+// OnRotate runs for every binlog stream connection, which starts with a
+// rotate event that has no timestamp, and again after each reconnect canal
+// makes by itself. It confirms the server behind the DSN is still the one the
+// positions are bound to; see checkServerUnchanged.
+func (h *cdcEventHandler) OnRotate(header *replication.EventHeader, _ *replication.RotateEvent) error {
+	if header == nil || header.Timestamp != 0 || h.uuidOf == nil {
+		return nil
+	}
+	return checkServerUnchanged(context.WithoutCancel(h.logCtx), h.uuidOf, h.serverUUID)
 }
 
 func (h *cdcEventHandler) OnRow(e *canal.RowsEvent) error {

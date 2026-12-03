@@ -1,0 +1,116 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mysql
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/conduitio-labs/conduit-connector-mysql/common"
+	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/matryer/is"
+)
+
+func TestVerifyPositionServer(t *testing.T) {
+	pos := func(uuid string) *common.CdcPosition {
+		return &common.CdcPosition{
+			ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000007", Pos: 4242},
+			ServerUUID:               uuid,
+		}
+	}
+	boom := errors.New("connection refused")
+
+	for name, tc := range map[string]struct {
+		pos      *common.CdcPosition
+		current  string
+		curErr   error
+		allow    bool
+		wantCode string // "" means success
+		wantUUID string // stamped uuid on success
+	}{
+		"no saved position":             {pos: nil, current: "A", wantUUID: ""},
+		"same server":                   {pos: pos("A"), current: "A", wantUUID: "A"},
+		"other server":                  {pos: pos("A"), current: "B", wantCode: CodePositionOtherServer},
+		"other server, allow is no way": {pos: pos("A"), current: "B", allow: true, wantCode: CodePositionOtherServer},
+		"named, server has no uuid":     {pos: pos("A"), curErr: common.ErrNoServerUUID, allow: true, wantCode: CodePositionOtherServer},
+		"legacy position refused":       {pos: pos(""), current: "A", wantCode: CodePositionServerUnverified},
+		"legacy position allowed":       {pos: pos(""), current: "A", allow: true, wantUUID: "A"},
+		"legacy, no uuid, refused":      {pos: pos(""), curErr: common.ErrNoServerUUID, wantCode: CodePositionServerUnverified},
+		"legacy, no uuid, allowed":      {pos: pos(""), curErr: common.ErrNoServerUUID, allow: true, wantUUID: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			var before common.CdcPosition
+			if tc.pos != nil {
+				before = *tc.pos
+			}
+
+			got, err := verifyPositionServer(tc.pos, tc.current, tc.curErr, tc.allow)
+			if tc.wantCode != "" {
+				var coded *Error
+				is.True(errors.As(err, &coded))
+				is.Equal(coded.Code, tc.wantCode)
+				is.Equal(coded.ConfigPath != "", true)
+				is.Equal(coded.Fix != "", true)
+				is.True(got == nil)
+				return
+			}
+			is.NoErr(err)
+			if tc.pos == nil {
+				is.True(got == nil)
+				return
+			}
+			is.Equal(got.ServerUUID, tc.wantUUID)
+			is.Equal(got.ReplicationEventPosition, before.ReplicationEventPosition)
+			is.Equal(tc.pos.ServerUUID, before.ServerUUID) // the saved position is not modified
+		})
+	}
+
+	t.Run("a failed identity read is not a pass", func(t *testing.T) {
+		is := is.New(t)
+		_, err := verifyPositionServer(pos("A"), "", boom, true)
+		is.True(errors.Is(err, boom))
+	})
+}
+
+func TestCDCEventHandler_OnRotate_ServerChanged(t *testing.T) {
+	fake := &replication.EventHeader{Timestamp: 0}
+	realRotate := &replication.EventHeader{Timestamp: 1700000000}
+	uuid := "A"
+	h := &cdcEventHandler{
+		serverUUID: "A",
+		logCtx:     context.Background(),
+		uuidOf:     func(context.Context) (string, error) { return uuid, nil },
+	}
+
+	t.Run("same server", func(t *testing.T) {
+		is.New(t).NoErr(h.OnRotate(fake, nil))
+	})
+	t.Run("a real rotate is not a connection", func(t *testing.T) {
+		uuid = "B"
+		defer func() { uuid = "A" }()
+		is.New(t).NoErr(h.OnRotate(realRotate, nil))
+	})
+	t.Run("reconnect reached another server", func(t *testing.T) {
+		is := is.New(t)
+		uuid = "B"
+		defer func() { uuid = "A" }()
+		err := h.OnRotate(fake, nil)
+		var coded *Error
+		is.True(errors.As(err, &coded))
+		is.Equal(coded.Code, CodePositionOtherServer)
+	})
+}

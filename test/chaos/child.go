@@ -116,6 +116,10 @@ func child() error {
 		"tables":             "^" + os.Getenv(envTable) + "$",
 		"snapshot.fetchSize": "50",
 		"cdc.disableLogs":    "true",
+		// The upgrade tests resume positions a release wrote, which do not
+		// name their server (see mysql.CodePositionServerUnverified). The
+		// DSN is the one server of the run.
+		"cdc.allowUnverifiedServer": "true",
 		// Small batches, so kills land between stored positions inside the
 		// snapshot and inside one binlog event.
 		"sdk.batch.size":  batchSize(),

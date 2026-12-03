@@ -29,6 +29,23 @@ jobs:
           --health-timeout=20s
           --health-retries=30
           --health-start-period=10s
+      # A second server, for tests that resume a position against another
+      # server (server_identity_integration_test.go).
+      mysql2:
+        image: mysql:8.0.39
+        env:
+          MYSQL_DATABASE: meroxadb
+          MYSQL_USER: meroxauser
+          MYSQL_PASSWORD: meroxapass
+          MYSQL_ROOT_PASSWORD: meroxaadmin
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=1s
+          --health-timeout=20s
+          --health-retries=30
+          --health-start-period=10s
     steps:
       - uses: actions/checkout@v4
 

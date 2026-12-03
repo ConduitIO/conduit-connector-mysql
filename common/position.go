@@ -220,6 +220,18 @@ type CdcPosition struct {
 	// older builds ignore the field and drop it on their next write. See
 	// docs/design-documents/20261012-cdc-snapshotted-tables.md.
 	TableCoverage *TableCoverage `json:"table_coverage,omitempty"`
+
+	// ServerUUID is @@server_uuid of the server the position was read from. A
+	// binlog file name and offset mean something only on the server that wrote
+	// them, so a restart against another server (a promoted replica, a restore,
+	// a different host behind the same name) is refused instead of resuming at
+	// an unrelated point (invariant 3). Empty means a position written before
+	// this field existed, or against a server with no @@server_uuid (MariaDB);
+	// such a position resumes only with cdc.allowUnverifiedServer. Additive,
+	// like TableCoverage: the position version is not bumped, older builds
+	// ignore the field and drop it on their next write. See
+	// docs/design-documents/20261204-cdc-position-server-identity.md.
+	ServerUUID string `json:"server_uuid,omitempty"`
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by

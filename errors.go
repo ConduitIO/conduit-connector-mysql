@@ -52,6 +52,18 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodePositionOtherServer: the saved CDC position was read from another
+	// server than the one the DSN reaches now, so its binlog file and offset
+	// mean nothing here. The source stops instead of resuming at an unrelated
+	// point and skipping or repeating records.
+	CodePositionOtherServer = "mysql.cdc.position_other_server"
+
+	// CodePositionServerUnverified: the saved CDC position does not say which
+	// server it was read from (written by a version before server identity, or
+	// the server has no @@server_uuid), so the source cannot tell whether
+	// resuming is safe. It stops unless cdc.allowUnverifiedServer is set.
+	CodePositionServerUnverified = "mysql.cdc.position_server_unverified"
+
 	// CodeDeleteWithoutPrimaryKey: a delete record targets a table without a
 	// primary key, so it cannot be matched to a row. The write fails instead of
 	// deleting every row.
@@ -160,6 +172,12 @@ const resumeFix = "this is a connector bug; please report it with the position f
 func errResumeEventNotFound(format string, args ...any) *Error {
 	return newError(ErrResumeEventNotFound, CodeResumeEventNotFound, "position", resumeFix, format, args...)
 }
+
+// ErrPositionOtherServer is the sentinel for CodePositionOtherServer.
+var ErrPositionOtherServer = errors.New("cdc position was read from another server")
+
+// ErrPositionServerUnverified is the sentinel for CodePositionServerUnverified.
+var ErrPositionServerUnverified = errors.New("cdc position does not identify its server")
 
 // ErrDeleteWithoutPrimaryKey is the sentinel for CodeDeleteWithoutPrimaryKey.
 var ErrDeleteWithoutPrimaryKey = errors.New("delete from a table without a primary key")

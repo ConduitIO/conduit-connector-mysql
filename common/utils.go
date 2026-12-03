@@ -16,6 +16,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -139,6 +140,28 @@ func GetServerID(ctx context.Context, db *sqlx.DB) (string, error) {
 	serverID := strconv.FormatUint(serverIDRow.ServerID, 10)
 
 	return serverID, nil
+}
+
+// ErrNoServerUUID means the server has no @@server_uuid (MariaDB), so it
+// cannot be told apart from another server by identity.
+var ErrNoServerUUID = errors.New("server has no @@server_uuid")
+
+// GetServerUUID returns @@server_uuid, the identity a CDC position is bound to.
+// It returns ErrNoServerUUID when the server does not have the variable
+// (MySQL error 1193, unknown system variable).
+func GetServerUUID(ctx context.Context, db *sqlx.DB) (string, error) {
+	var uuid string
+	if err := db.QueryRowxContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1193 {
+			return "", ErrNoServerUUID
+		}
+		return "", fmt.Errorf("failed to read @@server_uuid: %w", err)
+	}
+	if uuid == "" {
+		return "", ErrNoServerUUID
+	}
+	return uuid, nil
 }
 
 // PrimaryKeys contains all possible primary keys that a table can have. The

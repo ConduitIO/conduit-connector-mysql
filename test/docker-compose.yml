@@ -21,6 +21,27 @@ services:
       timeout: 20s
       retries: 30
 
+  # A second, independent server for tests that resume a position against
+  # another server (TestSource_Open_RefusesPositionFromOtherServer). Same image
+  # and binlog file names as db, a different @@server_uuid.
+  db2:
+    container_name: mysql_db2
+    image: mysql:8.0.39
+    environment:
+      MYSQL_DATABASE: meroxadb
+      MYSQL_USER: meroxauser
+      MYSQL_PASSWORD: meroxapass
+      MYSQL_ROOT_PASSWORD: meroxaadmin
+    ports:
+      - '3307:3306'
+    networks:
+      - main
+    healthcheck:
+      test: ['CMD', 'mysqladmin', 'ping', '-h', 'localhost']
+      interval: 1s
+      timeout: 20s
+      retries: 30
+
   # Adminer is a web-based SQL management tool. Useful on development
   adminer:
     container_name: adminer_ui
