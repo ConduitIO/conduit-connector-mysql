@@ -100,6 +100,14 @@ type fetchWorkerSingleKey struct {
 	primaryKey    string
 
 	start, end any
+
+	// ordinal: the key is bounded and paged by its number; see ordinalKeyType.
+	ordinal map[string]bool
+	// defs holds the column definition of each ordinal key column, saved in the
+	// position and re-checked before every chunk; see checkKeyDefinitions.
+	defs map[string]string
+	// resume: start is a row already delivered, which the first chunk skips.
+	resume bool
 }
 
 func newFetchWorkerByKey(
@@ -120,7 +128,17 @@ func (w *fetchWorkerSingleKey) table() string {
 }
 
 func (w *fetchWorkerSingleKey) fetchStartEnd(ctx context.Context) (isTableEmpty bool, err error) {
-	row, isEmpty, err := getMinMaxValues(ctx, w.primaryKey, w.config)
+	if w.ordinal == nil { // set only by tests that fake the database
+		if w.ordinal, err = ordinalKeys(ctx, w.config.db, w.config.table, []string{w.primaryKey}); err != nil {
+			return false, err
+		}
+	}
+
+	if w.defs, err = keyColumnDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal); err != nil {
+		return false, err
+	}
+
+	row, isEmpty, err := getMinMaxValues(ctx, w.primaryKey, w.ordinal[w.primaryKey], w.config)
 	if err != nil {
 		return false, err
 	} else if isEmpty {
@@ -128,9 +146,11 @@ func (w *fetchWorkerSingleKey) fetchStartEnd(ctx context.Context) (isTableEmpty 
 	}
 
 	w.start = row.MinValue
-	lastRead := w.lastPosition.LastRead
-	if lastRead != nil {
-		w.start = lastRead
+	if lastRead := w.lastPosition.LastRead; lastRead != nil {
+		if w.start, err = w.resumeFrom(lastRead); err != nil {
+			return false, err
+		}
+		w.resume = true
 	}
 
 	w.end = row.MaxValue
@@ -143,6 +163,26 @@ func (w *fetchWorkerSingleKey) fetchStartEnd(ctx context.Context) (isTableEmpty 
 		Msg("fetched start and end")
 
 	return false, nil
+}
+
+// resumeFrom returns the value the first chunk seeks past: the saved last key,
+// as the number for an ordinal key, after checking that the key's definition is
+// the one the number was saved under.
+func (w *fetchWorkerSingleKey) resumeFrom(lastRead any) (any, error) {
+	if !w.ordinal[w.primaryKey] {
+		return lastRead, nil
+	}
+	n, ok := asOrdinal(lastRead)
+	if !ok {
+		// resolveLegacyKeys forgets such a position; reaching here means it
+		// did not run. Do not seek from a label (invariant 3).
+		return nil, fmt.Errorf("the saved position of key column %q is a %T, not the key's number", w.primaryKey, lastRead)
+	}
+	saved := map[string]string{w.primaryKey: w.lastPosition.ColumnType}
+	if err := checkKeyDefinitions(w.config.table, saved, w.defs); err != nil {
+		return nil, err
+	}
+	return n, nil
 }
 
 func (w *fetchWorkerSingleKey) run(ctx context.Context) (err error) {
@@ -160,23 +200,44 @@ func (w *fetchWorkerSingleKey) run(ctx context.Context) (err error) {
 	// If the worker has been given a starting position it means that we have already
 	// read the record in that specific position, so we can just exclude it.
 
-	discardFirst := w.lastPosition.LastRead != nil
+	discardFirst := w.resume
 	chunkStart := w.start
 	for {
 		logger.Trace().
 			Str("chunk_start_hash", logHash(chunkStart)).
 			Str("end_hash", logHash(w.end)).Msg("fetching chunk")
 
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal, w.defs); err != nil {
+			return err
+		}
+		if testHookBeforeChunkSelect != nil {
+			testHookBeforeChunkSelect()
+		}
 		rowsChunk, err := w.selectRowsChunk(ctx, chunkStart, discardFirst)
 		if err != nil {
 			return fmt.Errorf("failed to select rows chunk: %w", err)
 		}
+		// Invariant 3: check again after the SELECT, before any row is handed on. An
+		// ALTER that committed between the check above and the SELECT paged and
+		// numbered this chunk under the new definition while the positions below
+		// would be stamped with the old one: the next resume would seek a number
+		// taken under one definition in the other, and skip rows with no error.
+		// The chunk is discarded.
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal, w.defs); err != nil {
+			return err
+		}
+		if err := errFirstChunkEmpty(w.config.table, len(rowsChunk.rows), discardFirst); err != nil {
+			return err
+		}
 		discardFirst = true
 
-		for _, row := range rowsChunk.rows {
+		for i, row := range rowsChunk.rows {
 			logger.Trace().Int("columns", len(row)).Msg("fetched row")
 
 			lastRead := row[w.primaryKey]
+			if n, ok := rowsChunk.ordinals[i][w.primaryKey]; ok {
+				lastRead = n
+			}
 			if lastRead == nil {
 				return ErrPrimaryKeyNotFoundInRow
 			}
@@ -209,6 +270,10 @@ type rowsChunk struct {
 	rows          []map[string]any
 	mysqlAvroCols []*avroNamedType
 	foundEnd      bool
+
+	// ordinals[i] holds the numbers of row i's ordinal key columns; see
+	// ordinalKeyType. Empty maps for a table with no such key.
+	ordinals []map[string]uint64
 }
 
 func (w *fetchWorkerSingleKey) selectRowsChunk(
@@ -221,7 +286,7 @@ func (w *fetchWorkerSingleKey) selectRowsChunk(
 	whereEnd := squirrel.LtOrEq{w.primaryKey: w.end}
 
 	query, args, err := squirrel.
-		Select("*").
+		Select(ordinalSelect([]string{w.primaryKey}, w.ordinal)...).
 		From(w.config.table).
 		Where(whereStart).Where(whereEnd).
 		OrderBy(w.primaryKey).
@@ -250,14 +315,20 @@ func (w *fetchWorkerSingleKey) selectRowsChunk(
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve column types: %w", err)
 	}
+	chunk.mysqlAvroCols = stripOrdinalColumns(chunk.mysqlAvroCols)
 
 	for rows.Next() {
 		row := map[string]any{}
 		if err := rows.MapScan(row); err != nil {
 			return nil, fmt.Errorf("failed to map scan row: %w", err)
 		}
+		ordinals, err := takeOrdinals(row, []string{w.primaryKey}, w.ordinal)
+		if err != nil {
+			return nil, err
+		}
 
 		chunk.rows = append(chunk.rows, row)
+		chunk.ordinals = append(chunk.ordinals, ordinals)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to close rows: %w", err)
@@ -285,6 +356,7 @@ func (w *fetchWorkerSingleKey) buildFetchData(
 			LastRead:    lastRead,
 			SnapshotEnd: w.end,
 			KeyType:     keyType,
+			ColumnType:  w.defs[w.primaryKey],
 		},
 	}
 
@@ -345,6 +417,12 @@ type fetchWorkerMultipleKey struct {
 
 	start, end common.TablePositionMultipleKey
 
+	// ordinal: the key columns bounded and paged by their number; see
+	// ordinalKeyType.
+	ordinal map[string]bool
+	// defs: see fetchWorkerSingleKey.defs.
+	defs map[string]string
+
 	// resume is true when start is a real, already-delivered row (the persisted
 	// last position) that must be excluded, false when start is only the table
 	// minimum and the first chunk must read from the beginning.
@@ -370,8 +448,17 @@ func (w *fetchWorkerMultipleKey) table() string {
 }
 
 func (w *fetchWorkerMultipleKey) fetchStartEnd(ctx context.Context) (tableEmpty bool, err error) {
+	w.ordinal, err = ordinalKeys(ctx, w.config.db, w.config.table, w.config.primaryKeys)
+	if err != nil {
+		return false, err
+	}
+
+	if w.defs, err = keyColumnDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal); err != nil {
+		return false, err
+	}
+
 	for _, primaryKey := range w.config.primaryKeys {
-		scanned, isEmpty, err := getMinMaxValues(ctx, primaryKey, w.config.fetchWorkerConfig)
+		scanned, isEmpty, err := getMinMaxValues(ctx, primaryKey, w.ordinal[primaryKey], w.config.fetchWorkerConfig)
 		if err != nil {
 			return false, fmt.Errorf("failed to get min max values: %w", err)
 		} else if isEmpty {
@@ -391,6 +478,13 @@ func (w *fetchWorkerMultipleKey) fetchStartEnd(ctx context.Context) (tableEmpty 
 	}
 
 	if last, ok := w.usableLastPosition(ctx); ok {
+		saved := make(map[string]string, len(last))
+		for _, item := range last {
+			saved[item.KeyName] = item.ColumnType
+		}
+		if err := checkKeyDefinitions(w.config.table, saved, w.defs); err != nil {
+			return false, err
+		}
 		w.start = last
 		w.resume = true
 	}
@@ -433,6 +527,15 @@ func (w *fetchWorkerMultipleKey) usableLastPosition(ctx context.Context) (common
 			return nil, false
 		}
 		item.KeyName = keys[i]
+		if w.ordinal[keys[i]] {
+			n, ok := asOrdinal(item.LastRead)
+			if !ok {
+				sdk.Logger(ctx).Warn().Str("table", w.config.table).
+					Msg("persisted composite key position holds a label for a key paged by number, restarting the table snapshot")
+				return nil, false
+			}
+			item.LastRead = n
+		}
 		resolved[i] = item
 	}
 
@@ -469,16 +572,29 @@ func (w *fetchWorkerMultipleKey) run(ctx context.Context) error {
 			Str("chunk_start_hash", logHash(chunkStart)).
 			Str("end_hash", logHash(w.end)).Msg("fetching chunk")
 
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal, w.defs); err != nil {
+			return err
+		}
+		if testHookBeforeChunkSelect != nil {
+			testHookBeforeChunkSelect()
+		}
 		rowsChunk, err := w.selectRowsChunk(ctx, tx, chunkStart, discardFirst)
 		if err != nil {
 			return fmt.Errorf("failed to select rows chunk: %w", err)
 		}
+		// Check again after the SELECT: see fetchWorkerSingleKey.run.
+		if err := recheckKeyDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal, w.defs); err != nil {
+			return err
+		}
+		if err := errFirstChunkEmpty(w.config.table, len(rowsChunk.rows), discardFirst); err != nil {
+			return err
+		}
 		discardFirst = true
 
-		for _, row := range rowsChunk.rows {
+		for i, row := range rowsChunk.rows {
 			sdk.Logger(ctx).Trace().Int("columns", len(row)).Msg("fetched row")
 
-			lastRead, found := w.getKeyPos(row)
+			lastRead, found := w.getKeyPos(row, rowsChunk.ordinals[i])
 			if !found {
 				return ErrPrimaryKeyNotFoundInRow
 			}
@@ -508,12 +624,15 @@ func (w *fetchWorkerMultipleKey) run(ctx context.Context) error {
 }
 
 func (w *fetchWorkerMultipleKey) getKeyPos(
-	row map[string]any,
+	row map[string]any, ordinals map[string]uint64,
 ) (pos common.TablePositionMultipleKey, found bool) {
 	for _, key := range w.config.primaryKeys {
 		val, ok := row[key]
 		if !ok {
 			return nil, false
+		}
+		if n, isOrdinal := ordinals[key]; isOrdinal {
+			val = n
 		}
 
 		pos = append(pos, common.TablePositionMultipleKeyItem{KeyName: key, LastRead: val})
@@ -526,7 +645,7 @@ func (w *fetchWorkerMultipleKey) selectRowsChunk(
 	ctx context.Context, tx *sqlx.Tx,
 	start common.TablePositionMultipleKey, discardFirst bool,
 ) (*rowsChunk, error) {
-	stmt := squirrel.Select("*").From(w.config.table)
+	stmt := squirrel.Select(ordinalSelect(w.config.primaryKeys, w.ordinal)...).From(w.config.table)
 
 	// Seek past the last delivered row. The predicate must be lexicographic over
 	// the key columns; independent "col > ?" terms ANDed together skip every row
@@ -563,14 +682,20 @@ func (w *fetchWorkerMultipleKey) selectRowsChunk(
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve column types: %w", err)
 	}
+	chunk.mysqlAvroCols = stripOrdinalColumns(chunk.mysqlAvroCols)
 
 	for rows.Next() {
 		row := map[string]any{}
 		if err := rows.MapScan(row); err != nil {
 			return nil, fmt.Errorf("failed to map scan row: %w", err)
 		}
+		ordinals, err := takeOrdinals(row, w.config.primaryKeys, w.ordinal)
+		if err != nil {
+			return nil, err
+		}
 
 		chunk.rows = append(chunk.rows, row)
+		chunk.ordinals = append(chunk.ordinals, ordinals)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to close rows: %w", err)
@@ -616,6 +741,7 @@ func (w *fetchWorkerMultipleKey) buildFetchData(
 		for _, colType := range colTypes {
 			if colType.Name == w.config.primaryKeys[i] {
 				typed[i].KeyType = colType.dbType
+				typed[i].ColumnType = w.defs[colType.Name]
 				break
 			}
 		}
@@ -684,14 +810,20 @@ type minmaxRow struct {
 }
 
 // getMinMaxValues fetches the maximum value of the primary key from the table.
+//
+// An ordinal key (see ordinalKeyType) is bounded by its number, as an uint64.
 func getMinMaxValues(
-	ctx context.Context, primaryKey string, config fetchWorkerConfig,
+	ctx context.Context, primaryKey string, ordinal bool, config fetchWorkerConfig,
 ) (scanned *minmaxRow, isTableEmpty bool, err error) {
 	var scannedRow minmaxRow
 
+	expr := primaryKey
+	if ordinal {
+		expr = ordinalExpr(primaryKey)
+	}
 	query := fmt.Sprintf(
 		"SELECT MIN(%s) as min_value, MAX(%s) as max_value FROM %s",
-		primaryKey, primaryKey, config.table)
+		expr, expr, config.table)
 
 	row := config.db.QueryRowxContext(ctx, query)
 	if err := row.StructScan(&scannedRow); err != nil {
@@ -703,6 +835,15 @@ func getMinMaxValues(
 
 	if scannedRow.MinValue == nil || scannedRow.MaxValue == nil {
 		return nil, true, nil
+	}
+	if ordinal {
+		lo, okLo := asOrdinal(scannedRow.MinValue)
+		hi, okHi := asOrdinal(scannedRow.MaxValue)
+		if !okLo || !okHi {
+			return nil, false, fmt.Errorf("the MIN and MAX numbers of key column %q are %T and %T, not unsigned integers",
+				primaryKey, scannedRow.MinValue, scannedRow.MaxValue)
+		}
+		scannedRow.MinValue, scannedRow.MaxValue = lo, hi
 	}
 
 	sdk.Logger(ctx).Debug().

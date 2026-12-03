@@ -427,3 +427,26 @@ func TestSnapshotPosition_KeyTypeRoundTripAndOldReaders(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(legacy.SnapshotPosition.Snapshots["t"].SingleKey.KeyType, "")
 }
+
+// v0.6.0 reads snapshot positions up to version 2. A snapshot position now
+// stores the key of an ENUM, SET or BIT column as a number, which a version 2
+// reader would compare as text and skip rows, so it must refuse it.
+func TestPosition_DowngradeToV060RefusesSnapshotPosition(t *testing.T) {
+	is := is.New(t)
+	const v060MaxPositionVersion = 2
+
+	snap, err := SnapshotPosition{Snapshots: SnapshotPositions{
+		"t": {SingleKey: &TablePositionSingleKey{LastRead: uint64(2), SnapshotEnd: uint64(9), KeyType: "enum"}},
+	}}.ToSDKPosition()
+	is.NoErr(err)
+	var env struct {
+		Version int `json:"version"`
+	}
+	is.NoErr(json.Unmarshal(snap, &env))
+	is.True(env.Version > v060MaxPositionVersion)
+
+	// CDC positions stay readable by it.
+	cdc := CdcPosition{ReplicationEventPosition: ReplicationEventPosition{Name: "binlog.000001", Pos: 4}}.ToSDKPosition()
+	is.NoErr(json.Unmarshal(cdc, &env))
+	is.True(env.Version <= v060MaxPositionVersion)
+}
