@@ -552,3 +552,79 @@ func keyID(r opencdc.Record) int64 {
 	}
 	return -1
 }
+
+// TestSource_NetworkBlipStopsAndRestartResumes is the regression test for the
+// third blocker of the second review of #262. A drop of the binlog connection on
+// the same server stops the source with a coded error (it no longer reconnects
+// inside go-mysql), and the restart from the last acked position resumes without
+// skipping anything; records after the acked one may come again, which
+// at-least-once allows.
+func TestSource_NetworkBlipStopsAndRestartResumes(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+
+	cfgA, err := mysqldriver.ParseDSN(testutils.DSN)
+	is.NoErr(err)
+	db := testutils.NewDB(t)
+	const table = "fo_blip"
+	is.NoErr(db.Exec("DROP TABLE IF EXISTS " + table).Error)
+	is.NoErr(db.Exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, v VARCHAR(6))").Error)
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS " + table) })
+
+	proxy := newFailoverProxy(t, cfgA.Addr)
+	viaProxy := cfgA.Clone()
+	viaProxy.Addr = proxy.addr()
+	cfg := func() map[string]string {
+		return map[string]string{"tables": "^" + table + "$", "snapshot.enabled": "false"}
+	}
+
+	source, err := openOn(ctx, is, viaProxy.FormatDSN(), cfg(), nil)
+	is.NoErr(err)
+	t.Cleanup(func() { teardownForCleanup(source) })
+
+	is.NoErr(db.Exec("INSERT INTO " + table + " VALUES (1, 'a')").Error)
+	recs := readOne(ctx, is, source)
+	is.Equal(keyID(recs[0]), int64(1))
+	is.NoErr(source.Ack(ctx, recs[0].Position))
+	acked := recs[0].Position
+
+	is.NoErr(db.Exec("INSERT INTO " + table + " VALUES (2, 'b')").Error)
+	recs = readOne(ctx, is, source) // read, not acked
+	is.Equal(keyID(recs[0]), int64(2))
+
+	proxy.closeAll() // the blip: the same server, the connections dropped
+	is.NoErr(db.Exec("INSERT INTO " + table + " VALUES (3, 'c'), (4, 'd')").Error)
+
+	var readErr error
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) && readErr == nil {
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := source.ReadN(readCtx, 1)
+		cancel()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			readErr = err
+		}
+	}
+	var coded *Error
+	is.True(errors.As(readErr, &coded))
+	is.Equal(coded.Code, CodeStreamLost)
+	is.True(coded.Fix != "" && coded.ConfigPath != "")
+	is.True(errors.Is(readErr, ErrCDCStreamLost))
+
+	// The restart resumes from the acked position: no id is missing, and the ones
+	// after it may be delivered again.
+	restartCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	src2, err := openOn(restartCtx, is, viaProxy.FormatDSN(), cfg(), acked)
+	is.NoErr(err)
+	t.Cleanup(func() { teardownForCleanup(src2) })
+	got := drainRecords(restartCtx, is, src2)
+	seen := map[int64]bool{}
+	for _, r := range got {
+		seen[keyID(r)] = true
+	}
+	for _, id := range []int64{2, 3, 4} {
+		is.True(seen[id]) // nothing skipped
+	}
+	is.True(!seen[1]) // what was acked does not come again
+}

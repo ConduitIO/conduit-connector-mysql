@@ -52,6 +52,12 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodeStreamLost: the binlog stream ended (a network drop, the server closed
+	// it) and the source stopped instead of reconnecting by itself. The restart
+	// verifies the server and resumes from the last acked position; nothing is
+	// skipped.
+	CodeStreamLost = "mysql.cdc.stream_lost"
+
 	// CodePositionOtherServer: the saved CDC position was read from another
 	// server than the one the DSN reaches now, so its binlog file and offset
 	// mean nothing here. The source stops instead of resuming at an unrelated

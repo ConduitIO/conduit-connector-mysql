@@ -44,10 +44,20 @@ import (
 // of docs/design-documents/20260724-snapshot-cdc-position-handoff.md.
 var ErrCDCStartPositionUnavailable = errors.New("cdc start position unavailable")
 
-// ErrCDCStreamLost is returned when the binlog stream was delivering events and
-// dropped. The source does not reconnect by itself; it stops, and the restart goes
+// ErrCDCStreamLost is the sentinel of CodeStreamLost: the binlog stream ended and
+// the source stops. The source does not reconnect by itself; the restart goes
 // through Open's identity and position checks.
 var ErrCDCStreamLost = errors.New("cdc binlog stream lost")
+
+// isMissingBinlog reports MySQL error 1236: the requested binlog file or offset is
+// not on the server.
+func isMissingBinlog(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "1236") || strings.Contains(msg, "Could not find first log file")
+}
 
 type cdcIterator struct {
 	config   cdcIteratorConfig
@@ -321,12 +331,18 @@ func (c *cdcIterator) wrapCanalRunErr() error {
 		return pj
 	}
 
-	if c.streamed.Load() {
-		// The stream was up and dropped. go-mysql does not reconnect (see
-		// common.buildCanalConfig); the restart re-verifies the server and the saved
-		// position before reading.
-		return fmt.Errorf("%w: restart the connector; the restart verifies that the server is the one the position was "+
-			"read from (mysql.cdc.position_other_server) before it reads again: %w", ErrCDCStreamLost, err)
+	// A purged binlog is the one server answer that means "the position cannot be
+	// resumed" (MySQL error 1236, below). Anything else that ends the stream, up or
+	// not yet delivering, is a lost stream: go-mysql does not reconnect (see
+	// common.buildCanalConfig), the source stops, and the restart re-verifies the
+	// server and the saved position before reading.
+	if !isMissingBinlog(err) {
+		return newError(ErrCDCStreamLost, CodeStreamLost, "position",
+			"restart the connector (Conduit's error recovery does): the restart verifies that the server is the one the "+
+				"position was read from and resumes from the last acked position; nothing is skipped and records after it "+
+				"may be delivered again. If it keeps failing, check the network path to the server and its max_allowed_packet "+
+				"and net_write_timeout",
+			"the binlog stream was lost (streamed=%v): %v", c.streamed.Load(), err)
 	}
 
 	var name string
