@@ -169,6 +169,14 @@ type TablePositionSingleKey struct {
 	// (the bytes "10" are both a VARCHAR and a DECIMAL key). Empty in positions
 	// written without it; additive, ignored by readers that do not know it.
 	KeyType string `json:"key_type,omitempty"`
+
+	// ColumnType is the column definition (information_schema COLUMN_TYPE, for
+	// example "enum('a','b')") of an ENUM, SET or BIT key, which is saved as a
+	// number. The number of an ENUM label or SET member is its place in that
+	// definition, so a changed definition gives the saved number another meaning;
+	// a resume refuses when it differs (mysql.snapshot.key_definition_changed).
+	// Empty for every other key type.
+	ColumnType string `json:"column_type,omitempty"`
 }
 
 type TablePositionMultipleKey []TablePositionMultipleKeyItem
@@ -180,6 +188,9 @@ type TablePositionMultipleKeyItem struct {
 
 	// KeyType: see TablePositionSingleKey.KeyType.
 	KeyType string `json:"key_type,omitempty"`
+
+	// ColumnType: see TablePositionSingleKey.ColumnType.
+	ColumnType string `json:"column_type,omitempty"`
 }
 
 type ReplicationEventPosition struct {

@@ -127,7 +127,7 @@ func resolveTablePosition(
 		if endReason != "" {
 			snapshotEnd = nil
 		}
-		return common.TablePosition{SingleKey: &common.TablePositionSingleKey{LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: tp.SingleKey.KeyType}}, ""
+		return common.TablePosition{SingleKey: &common.TablePositionSingleKey{LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: tp.SingleKey.KeyType, ColumnType: tp.SingleKey.ColumnType}}, ""
 
 	case tp.MultipleKey != nil:
 		items := *tp.MultipleKey
@@ -154,7 +154,7 @@ func resolveTablePosition(
 			if endReason != "" {
 				snapshotEnd = nil
 			}
-			out[i] = common.TablePositionMultipleKeyItem{KeyName: column, LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: item.KeyType}
+			out[i] = common.TablePositionMultipleKeyItem{KeyName: column, LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: item.KeyType, ColumnType: item.ColumnType}
 		}
 		return common.TablePosition{MultipleKey: &out}, ""
 	}
@@ -349,6 +349,10 @@ func checkKeyClass(v any, column, keyType string, types map[string]string) strin
 		return ""
 	}
 
+	if !ok && isOrdinalClass(columnClass) {
+		return fmt.Sprintf("the saved key of column %q (%s) is a %T, written by a version that paged this key type by its "+
+			"label or bytes; this version pages it by number, which a label cannot seek", column, dataType, v)
+	}
 	if !ok {
 		return fmt.Sprintf("the saved key is a %T but column %q is now %s: the column was retyped", v, column, dataType)
 	}

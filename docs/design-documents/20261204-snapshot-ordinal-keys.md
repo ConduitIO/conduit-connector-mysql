@@ -35,6 +35,15 @@ wrote must not skip rows; the fix must work for composite keys and for `tableCon
   by that number, so bounds, ordering and comparison agree. The computed column is removed before the row is built.
 - The position stores the number (an unsigned integer, already encoded type-exactly), with `key_type` as before.
   The record key and payload are unchanged: still the label or bytes.
+- **The number is bound to the column definition.** An ENUM number is the label's place in the definition and a
+  SET number its members' bits, so redefining the column (reordering, a value inserted mid-list) gives a saved
+  number another meaning while `DATA_TYPE` stays `enum`. Reproduced in review: `ENUM('a','b','c','d')`, `a` and `b`
+  delivered, `MODIFY k ENUM('d','c','b','a')`, resume: `b`, `a` again and `c`, `d` never. The position now records
+  `column_type` (`information_schema` `COLUMN_TYPE`, for example `enum('a','b','c','d')`) for each ordinal key, and
+  a resume whose current definition differs stops with `mysql.snapshot.key_definition_changed` (fail closed, not a
+  restart: the operator chose to change a key under a running snapshot and decides). The same check runs before
+  every chunk, so a redefinition while the snapshot runs stops it at the next chunk. A position that records no
+  definition for a number fails the same way. Guard `key-definition-bound`.
 - A saved position that holds a label or bytes for such a column cannot seek by number. `checkKeyClass` already
   restarts a table whose saved key does not fit the column (duplicates, never a gap); for these classes it now
   accepts only integers. The worker also refuses a non-integer saved key itself rather than seeking from it.
@@ -59,8 +68,10 @@ wrote must not skip rows; the fix must work for composite keys and for `tableCon
 | --- | --- |
 | Fresh snapshot, any key order | Every row, in key order. `TestSnapshotResume_KeyTypes` (enum in definition order, bit 8 and 64, set), `TestSnapshotResume_CompositeOrdinalKey`. |
 | Kill mid-table, resume | Resumes after the last number, no row skipped or repeated; the same tests at every cut point. |
-| Position from an earlier version holds a label | The table restarts from the first row (duplicates). `TestSnapshotResume_EnumKeyPositionFromPreviousBuild`. |
+| Position from v0.6.0 holds a label | The table restarts from the first row (duplicates). Tested with v0.6.0's literal bytes (envelope version 2, from its own encoder): `TestSnapshotResume_FromV060Position`, `TestSnapshotResume_CompositeFromV060Position`. An INT key in the same form resumes exactly. |
 | Column retyped between runs | `checkKeyClass` restarts the table, as before. |
+| ENUM/SET redefined between runs (reorder, value inserted mid-list) | `mysql.snapshot.key_definition_changed`, nothing delivered after it. `TestSnapshotResume_EnumRedefinedFailsClosed` (two shapes). |
+| ENUM redefined while the snapshot runs | Stops at the next chunk with the same code (same test, third case). |
 | Unknown key type with a bounds/comparison mismatch | First chunk empty: `mysql.snapshot.first_chunk_empty`. `TestFetchWorker_FirstChunkEmptyFails`. |
 | Rows deleted while the first chunk is read | Possible false stop; restart finds the table empty. |
 | NULL in an ENUM key | A key column is NOT NULL (sorting columns are validated as such), so there is none. |

@@ -75,6 +75,78 @@ func ordinalKeys(ctx context.Context, db *sqlx.DB, table string, columns []strin
 	return out, nil
 }
 
+// keyColumnDefinitions returns the COLUMN_TYPE of each ordinal key column.
+func keyColumnDefinitions(
+	ctx context.Context, db *sqlx.DB, table string, columns []string, ordinal map[string]bool,
+) (map[string]string, error) {
+	out := make(map[string]string, len(columns))
+	for _, col := range columns {
+		if !ordinal[col] {
+			continue
+		}
+		var def string
+		err := db.GetContext(ctx, &def, `
+			SELECT COLUMN_TYPE FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, table, col)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the definition of key column %q of table %q: %w", col, table, err)
+		}
+		out[col] = def
+	}
+	return out, nil
+}
+
+// checkKeyDefinitions fails when an ordinal key column's definition is not the
+// one the saved number was taken under. saved is the definition recorded in the
+// position; "" means a position that did not record one.
+//
+// Invariant 3: an ENUM or SET number is a place in the column definition.
+// Redefining the column (reordering, inserting a value mid-list) gives the saved
+// number another meaning, and the resume then skips the rows between the two. It
+// also guards a snapshot that is already running: the bounds and every chunk
+// were computed under one definition.
+//
+// guard: key-definition-bound tests=TestSnapshotResume_EnumRedefinedFailsClosed
+func checkKeyDefinitions(table string, saved, current map[string]string) error {
+	for col, cur := range current {
+		if saved[col] == cur {
+			continue
+		}
+		return newError(ErrKeyDefinitionChanged, CodeKeyDefinitionChanged, "tables",
+			"restore the column definition and restart to continue the snapshot, or clear the pipeline's position to "+
+				"snapshot every table again (expect duplicates); do not ALTER the key column of a table while its "+
+				"snapshot is in progress",
+			"key column %q of table %q is %s now and was %s when the snapshot position was saved; the position holds the "+
+				"key as its place in the definition, so a resume would skip rows",
+			col, table, cur, orNone(saved[col]))
+	}
+	return nil
+}
+
+// recheckKeyDefinitions re-reads the ordinal key columns' definitions and fails
+// when one changed since the worker read them, so a redefinition while a
+// snapshot runs stops it at the next chunk. A table with no ordinal key costs
+// nothing.
+func recheckKeyDefinitions(
+	ctx context.Context, db *sqlx.DB, table string, columns []string, ordinal map[string]bool, want map[string]string,
+) error {
+	if len(want) == 0 {
+		return nil
+	}
+	now, err := keyColumnDefinitions(ctx, db, table, columns, ordinal)
+	if err != nil {
+		return err
+	}
+	return checkKeyDefinitions(table, want, now)
+}
+
+func orNone(def string) string {
+	if def == "" {
+		return "not recorded"
+	}
+	return def
+}
+
 // asOrdinal converts a key number as the driver returns it, or as a position
 // stores it, to uint64. ok is false for anything else, such as the label of an
 // ENUM saved by an earlier version.
