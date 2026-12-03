@@ -52,6 +52,19 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodeSnapshotChunkEmpty: the snapshot found rows in a table (its MIN and
+	// MAX key exist) but the first chunk of rows returned none, so the key
+	// bounds and the comparison in the paging query disagree. The source stops
+	// instead of finishing the table with no rows.
+	CodeSnapshotChunkEmpty = "mysql.snapshot.first_chunk_empty"
+
+	// CodeKeyDefinitionChanged: an ENUM, SET or BIT key column was redefined
+	// since the snapshot position was saved (or while it ran). The position holds
+	// the key as a number, which is the place of a label in the definition, so
+	// the same number now names another value and a resume would skip rows. The
+	// source stops instead of resuming.
+	CodeKeyDefinitionChanged = "mysql.snapshot.key_definition_changed"
+
 	// CodeDeleteWithoutPrimaryKey: a delete record targets a table without a
 	// primary key, so it cannot be matched to a row. The write fails instead of
 	// deleting every row.
@@ -160,6 +173,12 @@ const resumeFix = "this is a connector bug; please report it with the position f
 func errResumeEventNotFound(format string, args ...any) *Error {
 	return newError(ErrResumeEventNotFound, CodeResumeEventNotFound, "position", resumeFix, format, args...)
 }
+
+// ErrSnapshotChunkEmpty is the sentinel for CodeSnapshotChunkEmpty.
+var ErrSnapshotChunkEmpty = errors.New("snapshot of a non-empty table returned no rows")
+
+// ErrKeyDefinitionChanged is the sentinel for CodeKeyDefinitionChanged.
+var ErrKeyDefinitionChanged = errors.New("snapshot key column definition changed")
 
 // ErrDeleteWithoutPrimaryKey is the sentinel for CodeDeleteWithoutPrimaryKey.
 var ErrDeleteWithoutPrimaryKey = errors.New("delete from a table without a primary key")

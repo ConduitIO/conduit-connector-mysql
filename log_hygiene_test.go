@@ -115,7 +115,7 @@ func TestFetchWorkerSingleKey_LogsDoNotContainKeyValues(t *testing.T) {
 			rows: [][]driver.Value{{secretKeyValue + "-min", secretKeyValue + "-max"}},
 		}),
 	}
-	w := &fetchWorkerSingleKey{config: cfg, primaryKey: "id", lastPosition: common.TablePositionSingleKey{LastRead: secretKeyValue + "-last"}}
+	w := &fetchWorkerSingleKey{config: cfg, primaryKey: "id", ordinal: map[string]bool{}, lastPosition: common.TablePositionSingleKey{LastRead: secretKeyValue + "-last"}}
 
 	empty, err := w.fetchStartEnd(ctx)
 	is.NoErr(err)

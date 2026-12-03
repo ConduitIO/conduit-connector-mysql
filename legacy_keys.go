@@ -127,7 +127,7 @@ func resolveTablePosition(
 		if endReason != "" {
 			snapshotEnd = nil
 		}
-		return common.TablePosition{SingleKey: &common.TablePositionSingleKey{LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: tp.SingleKey.KeyType}}, ""
+		return common.TablePosition{SingleKey: &common.TablePositionSingleKey{LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: tp.SingleKey.KeyType, ColumnType: tp.SingleKey.ColumnType}}, ""
 
 	case tp.MultipleKey != nil:
 		items := *tp.MultipleKey
@@ -154,7 +154,7 @@ func resolveTablePosition(
 			if endReason != "" {
 				snapshotEnd = nil
 			}
-			out[i] = common.TablePositionMultipleKeyItem{KeyName: column, LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: item.KeyType}
+			out[i] = common.TablePositionMultipleKeyItem{KeyName: column, LastRead: lastRead, SnapshotEnd: snapshotEnd, KeyType: item.KeyType, ColumnType: item.ColumnType}
 		}
 		return common.TablePosition{MultipleKey: &out}, ""
 	}
@@ -238,6 +238,10 @@ func byteValuedColumn(dataType, class string) bool {
 	}
 }
 
+func isOrdinalClass(class string) bool {
+	return class == classEnum || class == classSet || class == classBit
+}
+
 func isDecimalType(dataType string) bool { return dataType == "decimal" || dataType == "numeric" }
 
 // maxInt64 is the largest value the driver returns as an integer; a BIGINT
@@ -293,7 +297,7 @@ func checkKeyClass(v any, column, keyType string, types map[string]string) strin
 	// number). Restart the table: duplicates, never a skip. Only positions
 	// written without key_type reach this: v0/v1 positions from released builds,
 	// that is, pipelines that were mid-snapshot at upgrade time.
-	if keyType == "" && byteValuedColumn(dataType, columnClass) {
+	if keyType == "" && byteValuedColumn(dataType, columnClass) && !isOrdinalClass(columnClass) {
 		switch v.(type) {
 		case []byte, string:
 			return fmt.Sprintf("the saved key for column %q (%s) has no recorded type, so a retype of the column cannot be ruled out", column, dataType)
@@ -322,7 +326,16 @@ func checkKeyClass(v any, column, keyType string, types map[string]string) strin
 				ok = err == nil && u > maxInt64
 			}
 		}
-	case classText, classBinary, classTime, classEnum, classSet, classBit:
+	case classEnum, classSet, classBit:
+		// These keys are paged by their number (see ordinalKeyType): the index
+		// of an ENUM value, the bit mask of a SET, the value of a BIT. A saved
+		// label or bit string was compared with the column's own order, which
+		// is a different order, so it cannot seek here. Restart the table.
+		switch v.(type) {
+		case int64, uint64:
+			ok = true
+		}
+	case classText, classBinary, classTime:
 		switch v.(type) {
 		case []byte, string:
 			ok = true
@@ -336,6 +349,10 @@ func checkKeyClass(v any, column, keyType string, types map[string]string) strin
 		return ""
 	}
 
+	if !ok && isOrdinalClass(columnClass) {
+		return fmt.Sprintf("the saved key of column %q (%s) is a %T, written by a version that paged this key type by its "+
+			"label or bytes; this version pages it by number, which a label cannot seek", column, dataType, v)
+	}
 	if !ok {
 		return fmt.Sprintf("the saved key is a %T but column %q is now %s: the column was retyped", v, column, dataType)
 	}
