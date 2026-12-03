@@ -58,6 +58,9 @@ type harness struct {
 	run   int
 	// batch is the children's SDK batch size; "" for the default.
 	batch string
+	// refuseUnverified starts this build's children without
+	// cdc.allowUnverifiedServer.
+	refuseUnverified bool
 }
 
 type childProc struct {
@@ -97,6 +100,11 @@ func (h *harness) startBinary(bin, park string) *childProc {
 		envPark + "=" + park,
 		envDSN + "=" + testDSN(),
 		envBatch + "=" + h.batch,
+	}
+	if bin == "" && !h.refuseUnverified {
+		// The upgrade sequences resume positions a release wrote, which do not
+		// name their server. Only this build's children get the setting.
+		cmd.Env = append(cmd.Env, envAllowUnverified+"=1")
 	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out

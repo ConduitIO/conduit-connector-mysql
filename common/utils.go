@@ -16,10 +16,12 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"github.com/conduitio/conduit-commons/dialer"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -76,6 +78,16 @@ func buildCanalConfig(config CanalConfig) *canal.Config {
 	// Disable dumping
 	cfg.Dump.ExecutionPath = ""
 	cfg.ParseTime = true
+
+	// Invariant 3: a dropped binlog stream ends RunFrom with an error instead of
+	// being reconnected inside go-mysql. The syncer's own reconnect resumes at the
+	// last file and offset on whatever the address reaches now, and canal skips the
+	// rotate event of a reconnect to the same file name, so no connector hook sees
+	// the new connection (found in the review of #262: after a failover, a row of
+	// the new server was delivered under the old server's server_uuid and a row only
+	// the new server had was lost). The source stops; the restart goes through
+	// Open's checks (server UUID, GTID set, position) before it reads again.
+	cfg.DisableRetrySync = true
 	return cfg
 }
 
@@ -139,6 +151,79 @@ func GetServerID(ctx context.Context, db *sqlx.DB) (string, error) {
 	serverID := strconv.FormatUint(serverIDRow.ServerID, 10)
 
 	return serverID, nil
+}
+
+// ErrNoServerUUID means the server has no @@server_uuid (MariaDB), so it
+// cannot be told apart from another server by identity.
+var ErrNoServerUUID = errors.New("server has no @@server_uuid")
+
+// GetServerUUID returns @@server_uuid, the identity a CDC position is bound to.
+// It returns ErrNoServerUUID when the server does not have the variable
+// (MySQL error 1193, unknown system variable).
+func GetServerUUID(ctx context.Context, db *sqlx.DB) (string, error) {
+	var uuid string
+	if err := db.QueryRowxContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1193 {
+			return "", ErrNoServerUUID
+		}
+		return "", fmt.Errorf("failed to read @@server_uuid: %w", err)
+	}
+	if uuid == "" {
+		return "", ErrNoServerUUID
+	}
+	return uuid, nil
+}
+
+// GTIDMode returns @@gtid_mode ("ON", "OFF", ...), or "" for a server that has
+// none (MariaDB, unknown system variable 1193).
+func GTIDMode(ctx context.Context, db *sqlx.DB) (string, error) {
+	var mode string
+	if err := db.QueryRowxContext(ctx, "SELECT @@gtid_mode").Scan(&mode); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1193 {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to read @@gtid_mode: %w", err)
+	}
+	return mode, nil
+}
+
+// GTIDExecuted returns @@GLOBAL.gtid_executed, whitespace removed.
+func GTIDExecuted(ctx context.Context, db *sqlx.DB) (string, error) {
+	var set string
+	if err := db.QueryRowxContext(ctx, "SELECT @@GLOBAL.gtid_executed").Scan(&set); err != nil {
+		return "", fmt.Errorf("failed to read @@gtid_executed: %w", err)
+	}
+	return strings.Join(strings.Fields(set), ""), nil
+}
+
+// GTIDSubset reports whether every GTID in set is in the server's
+// @@gtid_executed, as the server itself evaluates GTID_SUBSET.
+func GTIDSubset(ctx context.Context, db *sqlx.DB, set string) (bool, error) {
+	var ok bool
+	if err := db.QueryRowxContext(ctx, "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)", set).Scan(&ok); err != nil {
+		return false, fmt.Errorf("failed to evaluate GTID_SUBSET: %w", err)
+	}
+	return ok, nil
+}
+
+// FreshServerUUID reads @@server_uuid over a connection opened for this one
+// query, never over a pooled one. A pooled connection stays open to whatever
+// answered when it was dialled, so after a DNS or VIP failover it keeps naming
+// the old server while a new connection reaches the new one. The connection is
+// dialled the way every other connection of the connector is (host dialer
+// included) and closed before returning.
+func FreshServerUUID(ctx context.Context, cfg *mysql.Config) (string, error) {
+	db, err := OpenConfig(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+
+	return GetServerUUID(ctx, db)
 }
 
 // PrimaryKeys contains all possible primary keys that a table can have. The

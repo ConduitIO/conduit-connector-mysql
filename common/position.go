@@ -234,6 +234,28 @@ type CdcPosition struct {
 	// older builds ignore the field and drop it on their next write. See
 	// docs/design-documents/20261012-cdc-snapshotted-tables.md.
 	TableCoverage *TableCoverage `json:"table_coverage,omitempty"`
+
+	// ServerUUID is @@server_uuid of the server the position was read from. A
+	// binlog file name and offset mean something only on the server that wrote
+	// them, so a restart against another server (a promoted replica, a restore,
+	// a different host behind the same name) is refused instead of resuming at
+	// an unrelated point (invariant 3). Empty means a position written before
+	// this field existed, or against a server with no @@server_uuid (MariaDB);
+	// such a position resumes only with cdc.allowUnverifiedServer. Additive,
+	// like TableCoverage: the position version is not bumped, older builds
+	// ignore the field and drop it on their next write. See
+	// docs/design-documents/20261204-cdc-position-server-identity.md.
+	ServerUUID string `json:"server_uuid,omitempty"`
+
+	// GTIDSet is a GTID set the server had executed when the position was read:
+	// the GTID of the event's transaction on a CDC record, @@gtid_executed for the
+	// position a snapshot starts CDC from. Empty when the server runs without
+	// GTIDs. A restart refuses the position unless GTID_SUBSET(GTIDSet,
+	// @@gtid_executed) holds (mysql.cdc.position_not_in_server_history), which
+	// catches a server restored from a backup older than the position: it keeps
+	// its @@server_uuid and its binlog file names, so neither tells it apart.
+	// Additive; see ServerUUID.
+	GTIDSet string `json:"gtid_set,omitempty"`
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by
