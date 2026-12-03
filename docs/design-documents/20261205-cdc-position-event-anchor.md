@@ -81,12 +81,13 @@ file, an offset past the end (`ERROR 1236`).
 - **The same microsecond.** A restored server that writes the same offsets with the same header, and commits the
   transaction in the same microsecond as the saved one. Not reachable by a restore (which takes much longer than a
   microsecond), and not failable closed: it is the resolution of the commit time.
-- **Servers that do not write the commit timestamp** (before 8.0.1): the GTID event's offset and, with GTIDs, its GTID are
-  still checked, and the rows event header (second resolution) for events with an offset.
+- **MySQL before 8.0.1 is refused** (`mysql.server.version_unsupported`, no opt-in; DeVaris, 2026-12-03): it does not write
+  the commit timestamp, and the weaker check it would leave is not offered. 5.7 is end of life.
 - **A file the restore carried whole.** The restored data directory contains the file P0 was created in, with the same
   creation time, and it grows past P0 with different writes. P0's file was created at the snapshot's start, after the
   backup the restore comes from, so a backup cannot contain it; a restore from a backup taken after P0 is not older than P0.
 - **A restore between the snapshot's start and the first record**: the anchor is taken before any record is emitted, so
   there is no position to restart from.
-- MariaDB: no `@@server_uuid`; positions stay unnamed and need the opt-in. The commit timestamp is read from MySQL's GTID
-  event format; the rows event header is checked.
+- **MariaDB** has no `@@server_uuid` and the anchor's GTID format is MySQL's: it is refused at every `Open`
+  (`mysql.server.identity_unavailable`) unless `cdc.allowUnverifiedServer` is set, and with the opt-in a restore can skip
+  events silently. The native check is ConduitIO/conduit-connector-mysql#269.

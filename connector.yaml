@@ -289,6 +289,14 @@ specification:
 
     ### MySQL Server Requirements:
 
+    - **MySQL 8.0.1 or later** (8.0, 8.4 and later). MySQL 5.7 is not supported: it is end of life and does not write the
+      commit timestamp in the GTID event of each transaction, which the source uses to check on every start that a saved
+      position still points at the event it was written for (so that a server restored from an older backup cannot make it
+      skip events silently). A MySQL older than 8.0.1 is refused at start with `mysql.server.version_unsupported`, and there
+      is no option to allow it. **MariaDB** has no `@@server_uuid` and no native check yet
+      (ConduitIO/conduit-connector-mysql#269): it is refused at every start with `mysql.server.identity_unavailable` unless
+      `cdc.allowUnverifiedServer` is set, and with that set a restore of a backup older than the saved position can make the
+      source skip events silently.
     - Binary Log (binlog) must be enabled.
     - Binlog format must be set to ROW.
     - Binlog row image must be set to FULL.
@@ -420,7 +428,7 @@ specification:
           - type: required
             value: ""
       - name: cdc.allowUnverifiedServer
-        description: 'Resume from a saved CDC position that cannot be checked: one that does not say which server it was read from (written by a version before positions named their server, or by a server with no @@server_uuid, MariaDB), or that does not name the binlog event or file it points at (written before positions carried an anchor, a snapshot''s start position included). The source cannot tell whether such a position belongs to the server the DSN reaches, or whether that server was restored from an older backup, and refuses it with mysql.cdc.position_server_unverified or mysql.cdc.position_unanchored unless this is set. Set it once, only when the DSN reaches the server the position was read from and it was not restored; positions written afterwards name the server and the event. A position that names another server, or an event the server does not hold at that offset, is always refused.'
+        description: 'Lets the source run without the checks that bind a position to its server, and resume a position that cannot be checked. WARNING: with this set, a server restored from a backup older than the saved position, or replaced under the same name, can make the source skip events silently, with no error; set it only for what it is for, once. It covers: a saved CDC position that does not say which server it was read from (written by a version before positions named their server) or that does not name the binlog event or file it points at (written before positions carried an anchor, a snapshot''s start position included): set it once when the DSN reaches the server the position was read from and it was not restored, and positions written afterwards name the server and the event. And a server with no @@server_uuid (MariaDB), which the source refuses at every start (mysql.server.identity_unavailable) unless this is set, and where it stays set: no native check exists for MariaDB yet (ConduitIO/conduit-connector-mysql#269). A position that names another server, or an event the server does not hold at that offset, is always refused. MySQL servers older than 8.0.1 are refused (mysql.server.version_unsupported) and this does not change that.'
         type: bool
         default: ""
         validations: []
