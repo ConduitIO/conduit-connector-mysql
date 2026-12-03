@@ -43,8 +43,11 @@ const (
 	// version 1 readers cannot interpret: they refuse the position (see
 	// ErrPositionVersionUnsupported) instead of seeking on a misread key. CDC
 	// positions are unaffected, so a downgrade is refused only while a snapshot
-	// is in progress.
-	SnapshotPositionVersion = 2
+	// is in progress. It is 3 because the key of an ENUM, SET or BIT column is
+	// written as its number, not its label or bytes (see snapshot_ordinal.go in
+	// the connector package): a version 2 reader would compare that number with
+	// the column as text and skip rows.
+	SnapshotPositionVersion = 3
 
 	// CurrentPositionVersion is the highest envelope version this build reads.
 	// Bump it whenever a position-format change is not safely readable by the

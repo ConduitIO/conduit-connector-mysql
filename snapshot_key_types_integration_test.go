@@ -52,6 +52,15 @@ func TestSnapshotResume_KeyTypes(t *testing.T) {
 		{"varbinary", "VARBINARY(8)", []string{"X'01'", "X'0102'", "X'02'", "X'80'", "X'FF00'", "X'FFFF'"}},
 		{"datetime", "DATETIME(6)", []string{"'2020-01-01 00:00:00.000001'", "'2020-01-01 00:00:00.000002'", "'2020-06-01 12:00:00'", "'2021-01-01 00:00:00'", "'2021-01-01 00:00:01'", "'2030-12-31 23:59:59.999999'"}},
 		{"date", "DATE", []string{"'2020-01-01'", "'2020-01-02'", "'2020-02-01'", "'2021-01-01'", "'2022-01-01'", "'2030-12-31'"}},
+		// Regression for #209 and #210: a BIT, ENUM or SET key was bounded and
+		// paged by values that MySQL does not compare the way it orders them,
+		// which delivered no rows (or skipped rows) and reported nothing.
+		// ENUM and SET sort by definition index and bit value; the literals
+		// below are in that order, which is not the order of the labels.
+		{"enum_definition_order", "ENUM('z','m','a','y','b','c')", []string{"'z'", "'m'", "'a'", "'y'", "'b'", "'c'"}},
+		{"bit_8", "BIT(8)", []string{"b'00000001'", "b'00000010'", "b'00000011'", "b'10000000'", "b'11001000'", "b'11111111'"}},
+		{"bit_64", "BIT(64)", []string{"1", "2", "9007199254740993", "9223372036854775808", "18446744073709551614", "18446744073709551615"}},
+		{"set", "SET('a','b','c')", []string{"'a'", "'b'", "'a,b'", "'c'", "'a,c'", "'b,c'"}},
 		{"double", "DOUBLE", []string{"-1.5", "-0.1", "0.1", "0.2", "1.5", "1e10"}},
 	}
 

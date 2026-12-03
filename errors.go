@@ -52,6 +52,12 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodeSnapshotChunkEmpty: the snapshot found rows in a table (its MIN and
+	// MAX key exist) but the first chunk of rows returned none, so the key
+	// bounds and the comparison in the paging query disagree. The source stops
+	// instead of finishing the table with no rows.
+	CodeSnapshotChunkEmpty = "mysql.snapshot.first_chunk_empty"
+
 	// CodeDeleteWithoutPrimaryKey: a delete record targets a table without a
 	// primary key, so it cannot be matched to a row. The write fails instead of
 	// deleting every row.
@@ -160,6 +166,9 @@ const resumeFix = "this is a connector bug; please report it with the position f
 func errResumeEventNotFound(format string, args ...any) *Error {
 	return newError(ErrResumeEventNotFound, CodeResumeEventNotFound, "position", resumeFix, format, args...)
 }
+
+// ErrSnapshotChunkEmpty is the sentinel for CodeSnapshotChunkEmpty.
+var ErrSnapshotChunkEmpty = errors.New("snapshot of a non-empty table returned no rows")
 
 // ErrDeleteWithoutPrimaryKey is the sentinel for CodeDeleteWithoutPrimaryKey.
 var ErrDeleteWithoutPrimaryKey = errors.New("delete from a table without a primary key")
