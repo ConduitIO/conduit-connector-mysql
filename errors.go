@@ -206,6 +206,7 @@ var ErrPositionNotInServerHistory = errors.New("cdc position is not in the serve
 
 // ErrPositionServerUnverified is the sentinel for CodePositionServerUnverified.
 var ErrPositionServerUnverified = errors.New("cdc position does not identify its server")
+
 // ErrSnapshotChunkEmpty is the sentinel for CodeSnapshotChunkEmpty.
 var ErrSnapshotChunkEmpty = errors.New("snapshot of a non-empty table returned no rows")
 
