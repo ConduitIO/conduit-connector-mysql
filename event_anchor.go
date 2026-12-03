@@ -55,6 +55,9 @@ const binlogFileStart = 4
 // the GTID.
 type fetchedEvent struct {
 	Header *replication.EventHeader
+	// CommitUs is the immediate commit timestamp of a GTID event (anonymous or
+	// not), in microseconds.
+	CommitUs uint64
 	// GTID is "uuid:gno" for a GTID event of a server with gtid_mode=ON; "" for
 	// every other event and for an anonymous GTID event.
 	GTID string
@@ -176,16 +179,34 @@ func verifyPositionAnchor(ctx context.Context, fetch fetchEventFunc, pos *common
 		}
 	}
 
-	if a.GTIDStart != 0 && pos.GTIDSet != "" {
+	if a.File {
+		// The first event of the binlog file the position starts in is the file's
+		// identity: its creation time and the server that wrote it.
+		ev, err := read(a.Start)
+		if err != nil {
+			return err
+		}
+		h := ev.Header
+		if uint8(h.EventType) != a.EventType || h.Timestamp != a.Timestamp || h.ServerID != a.ServerID {
+			return mismatch("binlog file %s was created at %d by server_id %d (event type %d), not at %d by server_id %d (type %d): the file is "+
+				"not the one the position was written in", pos.Name, h.Timestamp, h.ServerID, h.EventType, a.Timestamp, a.ServerID, a.EventType)
+		}
+		return nil
+	}
+
+	if a.GTIDStart != 0 {
 		ev, err := read(a.GTIDStart)
 		if err != nil {
 			return err
 		}
-		if !ev.IsGTIDEvent || ev.GTID == "" {
+		if !ev.IsGTIDEvent {
 			return mismatch("the event at offset %d is not the GTID event of the saved transaction", a.GTIDStart)
 		}
 		if ev.GTID != pos.GTIDSet {
-			return mismatch("the transaction at offset %d is %s, not %s", a.GTIDStart, ev.GTID, pos.GTIDSet)
+			return mismatch("the transaction at offset %d is %q, not %q", a.GTIDStart, ev.GTID, pos.GTIDSet)
+		}
+		if a.GTIDCommitUs != 0 && ev.CommitUs != a.GTIDCommitUs {
+			return mismatch("the transaction at offset %d was committed at %d, not at %d (microseconds)", a.GTIDStart, ev.CommitUs, a.GTIDCommitUs)
 		}
 	}
 
@@ -203,10 +224,9 @@ func verifyPositionAnchor(ctx context.Context, fetch fetchEventFunc, pos *common
 	return nil
 }
 
-// requireAnchor refuses a CDC position that cannot be checked against the binlog:
-// one written before anchors existed, or inside a compressed transaction on a
-// server without GTIDs (an event without an offset). It is the same explicit
-// opt-in as a position that does not name its server.
+// requireAnchor refuses a position that cannot be checked against the binlog: one
+// written before anchors existed (a snapshot's start position included). It is the
+// same explicit opt-in as a position that does not name its server.
 //
 // guard: position-anchor-required tests=TestRequireAnchor
 func requireAnchor(pos *common.CdcPosition, allowUnverified bool) error {
@@ -216,8 +236,7 @@ func requireAnchor(pos *common.CdcPosition, allowUnverified bool) error {
 	return newError(ErrPositionUnanchored, CodePositionUnanchored, "cdc.allowUnverifiedServer",
 		"if the DSN reaches the server the position was read from and it was not restored from a backup, set "+
 			"cdc.allowUnverifiedServer=true once: positions written from then on name their event. Otherwise "+positionFixReset+
-			". Events inside a compressed transaction (binlog_transaction_compression=ON) on a server without GTIDs have no offset to "+
-			"name, so such a pipeline keeps the setting",
+			"",
 		"the saved cdc position (binlog %s at %d) does not name the binlog event it points at, so it cannot be checked "+
 			"against what the server holds at that offset", pos.Name, pos.Pos)
 }
@@ -225,7 +244,7 @@ func requireAnchor(pos *common.CdcPosition, allowUnverified bool) error {
 // fillGTID decodes the GTID of a raw GTID event into out. Anything else is left as
 // it is.
 func fillGTID(out *fetchedEvent, raw []byte, crc bool) error {
-	if out.Header.EventType != replication.GTID_EVENT || len(raw) <= replication.EventHeaderSize {
+	if (out.Header.EventType != replication.GTID_EVENT && out.Header.EventType != replication.ANONYMOUS_GTID_EVENT) || len(raw) <= replication.EventHeaderSize {
 		return nil
 	}
 	out.IsGTIDEvent = true
@@ -237,6 +256,7 @@ func fillGTID(out *fetchedEvent, raw []byte, crc bool) error {
 	if err := g.Decode(body); err != nil {
 		return fmt.Errorf("cannot decode the GTID event at the saved position: %w", err)
 	}
+	out.CommitUs = g.ImmediateCommitTimestamp
 	if g.GNO == 0 {
 		return nil
 	}

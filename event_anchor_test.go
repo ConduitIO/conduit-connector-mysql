@@ -111,3 +111,81 @@ func TestVerifyPositionAnchor(t *testing.T) {
 		is.New(t).NoErr(verifyPositionAnchor(context.Background(), nil, &common.CdcPosition{}))
 	})
 }
+
+// The anchor of a snapshot's start position is the identity of the binlog file it
+// is in: the creation time and the server_id of its first event.
+func TestVerifyPositionAnchor_File(t *testing.T) {
+	pos := &common.CdcPosition{
+		ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000002", Pos: 157},
+		Anchor:                   &common.EventAnchor{File: true, Start: 4, Timestamp: 1700000000, EventType: 15, ServerID: 1},
+	}
+	first := func(ts uint32, server uint32) fetchEventFunc {
+		return func(_ context.Context, _ string, start uint32) (*fetchedEvent, error) {
+			if start != 4 {
+				return nil, errors.New("not the first event")
+			}
+			return &fetchedEvent{Header: &replication.EventHeader{Timestamp: ts, EventType: 15, ServerID: server, LogPos: 126, EventSize: 122}}, nil
+		}
+	}
+	is := is.New(t)
+	is.NoErr(verifyPositionAnchor(context.Background(), first(1700000000, 1), pos))
+	for _, f := range []fetchEventFunc{first(1700000001, 1), first(1700000000, 2)} {
+		err := verifyPositionAnchor(context.Background(), f, pos)
+		var coded *Error
+		is.True(errors.As(err, &coded))
+		is.Equal(coded.Code, CodePositionEventMismatch)
+	}
+}
+
+// The GTID event of the transaction is checked by its offset and its commit time,
+// anonymous or not: an event inside a compressed transaction has no offset of its
+// own and is anchored by it alone.
+func TestVerifyPositionAnchor_GTIDEvent(t *testing.T) {
+	pos := func(gtid string, rows bool) *common.CdcPosition {
+		a := &common.EventAnchor{GTIDStart: 200, GTIDCommitUs: 1700000000123456}
+		if rows {
+			a.Start, a.Timestamp, a.EventType, a.ServerID = 500, 1700000000, 30, 1
+		}
+		return &common.CdcPosition{
+			ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000007", Pos: 600},
+			GTIDSet:                  gtid, Anchor: a,
+		}
+	}
+	gtidEvent := func(gtid string, us uint64) fetchEventFunc {
+		return func(_ context.Context, _ string, start uint32) (*fetchedEvent, error) {
+			if start == 200 {
+				return &fetchedEvent{Header: &replication.EventHeader{}, IsGTIDEvent: true, GTID: gtid, CommitUs: us}, nil
+			}
+			return &fetchedEvent{Header: &replication.EventHeader{Timestamp: 1700000000, EventType: 30, ServerID: 1, LogPos: 600, EventSize: 100}}, nil
+		}
+	}
+	notGTID := func(_ context.Context, _ string, _ uint32) (*fetchedEvent, error) {
+		return &fetchedEvent{Header: &replication.EventHeader{}}, nil
+	}
+	for name, tc := range map[string]struct {
+		pos      *common.CdcPosition
+		fetch    fetchEventFunc
+		wantCode string
+	}{
+		"anonymous GTID event, same commit time":   {pos: pos("", true), fetch: gtidEvent("", 1700000000123456)},
+		"anonymous, a microsecond later":           {pos: pos("", true), fetch: gtidEvent("", 1700000000123457), wantCode: CodePositionEventMismatch},
+		"compressed (no rows offset), same commit": {pos: pos("", false), fetch: gtidEvent("", 1700000000123456)},
+		"compressed, another commit time":          {pos: pos("", false), fetch: gtidEvent("", 1700000000999999), wantCode: CodePositionEventMismatch},
+		"GTID: same number, another commit time":   {pos: pos("u:6", true), fetch: gtidEvent("u:6", 1700000000555555), wantCode: CodePositionEventMismatch},
+		"GTID: another number":                     {pos: pos("u:6", true), fetch: gtidEvent("u:7", 1700000000123456), wantCode: CodePositionEventMismatch},
+		"GTID: the same":                           {pos: pos("u:6", true), fetch: gtidEvent("u:6", 1700000000123456)},
+		"not a GTID event at that offset":          {pos: pos("", true), fetch: notGTID, wantCode: CodePositionEventMismatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			err := verifyPositionAnchor(context.Background(), tc.fetch, tc.pos)
+			if tc.wantCode == "" {
+				is.NoErr(err)
+				return
+			}
+			var coded *Error
+			is.True(errors.As(err, &coded))
+			is.Equal(coded.Code, tc.wantCode)
+		})
+	}
+}

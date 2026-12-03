@@ -61,7 +61,7 @@ type SourceConfig struct {
 	// Removed. The unsafe snapshot no longer exists: true fails validation with a migration message, false is accepted and ignored. Tables without a primary key need tableConfig.<table>.sortingColumn.
 	UnsafeSnapshot bool `json:"snapshot.unsafe"`
 
-	// Resume from a saved CDC position that cannot be checked: one that does not say which server it was read from (written by a version before positions named their server, or by a server with no @@server_uuid, MariaDB), or that does not name the binlog event it points at (written before positions carried an event anchor, or an event inside a compressed transaction on a server without GTIDs, which has no offset to name). The source cannot tell whether such a position belongs to the server the DSN reaches, or whether that server was restored from an older backup, and refuses it with mysql.cdc.position_server_unverified or mysql.cdc.position_unanchored unless this is set. Set it once, only when the DSN reaches the server the position was read from and it was not restored; positions written afterwards name the server and the event. A position that names another server, or an event the server does not hold at that offset, is always refused.
+	// Resume from a saved CDC position that cannot be checked: one that does not say which server it was read from (written by a version before positions named their server, or by a server with no @@server_uuid, MariaDB), or that does not name the binlog event or file it points at (written before positions carried an anchor, a snapshot's start position included). The source cannot tell whether such a position belongs to the server the DSN reaches, or whether that server was restored from an older backup, and refuses it with mysql.cdc.position_server_unverified or mysql.cdc.position_unanchored unless this is set. Set it once, only when the DSN reaches the server the position was read from and it was not restored; positions written afterwards name the server and the event. A position that names another server, or an event the server does not hold at that offset, is always refused.
 	AllowUnverifiedServer bool `json:"cdc.allowUnverifiedServer"`
 
 	// Controls whether the snapshot is done.
@@ -240,10 +240,11 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		return err
 	}
 
-	if pos.CdcPosition != nil { // a snapshot's start position points at the end of the log, not at an event
-		if err := requireAnchor(plan.cdcPosition, s.config.AllowUnverifiedServer); err != nil {
-			return err
-		}
+	// Every position a restart resumes CDC from must be checkable: a CDC position
+	// names its event, a snapshot's start position names the binlog file it was
+	// taken in.
+	if err := requireAnchor(plan.cdcPosition, s.config.AllowUnverifiedServer); err != nil {
+		return err
 	}
 	if err := verifyPositionAnchor(ctx, newEventFetcher(s.config.MysqlCfg()), plan.cdcPosition); err != nil {
 		return err

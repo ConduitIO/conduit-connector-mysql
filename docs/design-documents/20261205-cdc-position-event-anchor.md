@@ -26,8 +26,8 @@ file, an offset past the end (`ERROR 1236`).
 
 ## Decision
 
-- `CdcPosition.Anchor` (`anchor`, additive): `start`, `ts`, `type`, `server_id` of the rows event, `gtid_start` of the
-  transaction's GTID event. Taken from the event headers the handler already sees. The timestamp is what separates two
+- `CdcPosition.Anchor` (`anchor`, additive): `start`, `ts`, `type`, `server_id` of the rows event; `gtid_start` and
+  `gtid_commit_us` of the transaction's GTID event; `file` for a snapshot's start position. Taken from the event headers the handler already sees. The timestamp is what separates two
   histories that have events of the same size at the same offsets: the restored server writes them later.
 - `verifyPositionAnchor` reads the event at `anchor.start` (and the GTID event at `anchor.gtid_start`) with a raw
   one-event dump on its own connection, dialled the way every connection of the connector is (host dialer included),
@@ -35,10 +35,21 @@ file, an offset past the end (`ERROR 1236`).
   match, and the GTID in the GTID event equals the position's. A purged file keeps its own error. A failed read is a
   failure to open, never a pass. The check runs on every `Open`, and since a dropped stream stops the source (#262)
   every reconnect is an `Open`.
-- A CDC position without an anchor that can be checked is refused with `mysql.cdc.position_unanchored` unless
-  `cdc.allowUnverifiedServer` is set: positions written before this change (one explicit opt-in per pipeline, the same
-  one as for a position that names no server), and events inside a compressed transaction on a server without GTIDs
-  (no offset to name: such a pipeline keeps the setting). With GTIDs such an event is anchored by its GTID event.
+- **The transaction's GTID event is always the second anchor, anonymous or not.** MySQL writes a GTID event before every
+  transaction, an anonymous one with `gtid_mode=OFF`, and it carries the immediate commit timestamp in microseconds
+  (confirmed on 8.0.39 in the review). `OnGTID` records its start offset and commit time; `Open` reads that event and
+  compares both, and the GTID when there is one. This anchors an event inside a compressed transaction, which has no
+  offset of its own, and shrinks "the same second" to "the same microsecond".
+- **A snapshot's start position (P0) is anchored to the binlog file it is in.** At a fresh snapshot start the server is
+  told to begin a new binlog file (`FLUSH NO_WRITE_TO_BINLOG BINARY LOGS`: not replicated, and it needs the RELOAD
+  privilege the table lock already needs), P0 is read after it, and the anchor is that file's first event (the format
+  description: creation time, `server_id`; `file: true`). The file was created at the snapshot's start, after any backup a
+  restore could come from, so a restored server that reaches the same file name creates it later and `Open` refuses. The
+  cost is one extra binlog file per fresh snapshot.
+- A CDC or start position without an anchor that can be checked (written before this change) is refused with
+  `mysql.cdc.position_unanchored` unless `cdc.allowUnverifiedServer` is set: one explicit opt-in per pipeline, the same as
+  for a position that names no server. Positions written from then on are anchored, compressed transactions and snapshot
+  starts included, so the opt-in is no longer permanent for anyone.
 
 ## Alternatives
 
@@ -55,7 +66,10 @@ file, an offset past the end (`ERROR 1236`).
 | --- | --- |
 | Restore under the same UUID, file grown past the offset, same sizes, `gtid_mode=OFF` | `mysql.cdc.position_event_mismatch`. `TestSource_Open_RefusesPositionAfterBackupRestore/gtid_mode=OFF` |
 | The same with `gtid_mode=ON` and the saved GNO executed again | the same code. `.../gtid_mode=ON` |
-| Position from #262 or before (no anchor) | `mysql.cdc.position_unanchored` unless `cdc.allowUnverifiedServer`. `TestRequireAnchor` |
+| The same, rows events with the same header (same second, size, type, `server_id`), `gtid_mode` off or on, compressed or not | `mysql.cdc.position_event_mismatch` by the GTID event's commit time. `TestSource_Open_RefusesPositionAfterRestoreSameSecond` (four variants) |
+| Restore between a snapshot's start and a restart in the middle of it (the binlog reaches the same file name later) | the same code, by the file anchor. `TestSource_Open_RefusesMidSnapshotPositionAfterRestore` (both GTID modes) |
+| Position from #262 or before (no anchor), a snapshot's start included | `mysql.cdc.position_unanchored` unless `cdc.allowUnverifiedServer`. `TestRequireAnchor` |
+| The one-event connection | goes through the host dialer: `TestHostDialer_EventFetcherUsesDialer`, `TestHostDialer_OpenWithAnchoredPosition` |
 | The event at the saved offset is the saved one | resumes. `TestSource_Open_AnchoredPositionResumes` |
 | Not a boundary, other size, type, server_id, timestamp | the code. `TestVerifyPositionAnchor` |
 | The file was purged | `ErrCDCStartPositionUnavailable`, as before |
@@ -64,13 +78,15 @@ file, an offset past the end (`ERROR 1236`).
 
 ## Not covered
 
-- **A mid-snapshot position** (a snapshot's start position, `snapshot_position.cdc_start`) points at the end of the log,
-  not at an event, so it has no anchor. It keeps #262's checks (server UUID, the executed GTID set at that point).
-  Closing it needs the last event before the start position, which cannot be found without reading the file.
-- **Events inside a compressed transaction without GTIDs** have no offset (above): checked only by the opt-in.
-- **Same second, same size, same type, same `server_id`, same offset**: a restored server writes an identical event
-  header in the same second as the saved one. The timestamp has a one second resolution; with GTIDs the GTID event is
-  checked as well.
-- **The restore point is exactly the saved event**: then the history is the same up to it and nothing is skipped.
-- MariaDB: no `@@server_uuid`; positions stay unnamed and need the opt-in. Its GTID event is not decoded here; the rows
-  event header is.
+- **The same microsecond.** A restored server that writes the same offsets with the same header, and commits the
+  transaction in the same microsecond as the saved one. Not reachable by a restore (which takes much longer than a
+  microsecond), and not failable closed: it is the resolution of the commit time.
+- **Servers that do not write the commit timestamp** (before 8.0.1): the GTID event's offset and, with GTIDs, its GTID are
+  still checked, and the rows event header (second resolution) for events with an offset.
+- **A file the restore carried whole.** The restored data directory contains the file P0 was created in, with the same
+  creation time, and it grows past P0 with different writes. P0's file was created at the snapshot's start, after the
+  backup the restore comes from, so a backup cannot contain it; a restore from a backup taken after P0 is not older than P0.
+- **A restore between the snapshot's start and the first record**: the anchor is taken before any record is emitted, so
+  there is no position to restart from.
+- MariaDB: no `@@server_uuid`; positions stay unnamed and need the opt-in. The commit timestamp is read from MySQL's GTID
+  event format; the rows event header is checked.

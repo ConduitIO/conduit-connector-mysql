@@ -17,10 +17,12 @@ package mysql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-mysql/common"
 	testutils "github.com/conduitio-labs/conduit-connector-mysql/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
@@ -134,4 +136,194 @@ func TestSource_Open_AnchoredPositionResumes(t *testing.T) {
 	got := drainRecords(ctx, is, src2)
 	is.Equal(len(got), 1)
 	is.True(hasRecordFor(got, opencdc.OperationCreate, 3))
+}
+
+// TestSource_Open_RefusesPositionAfterRestoreSameSecond closes the two cases the
+// first version left open. In both the restored history writes events that agree
+// with the saved ones in everything a rows event header says: offset, size, type,
+// server_id and timestamp (the session's TIMESTAMP is pinned, which is what an
+// identical event in the same second looks like). What differs is the commit time
+// of the transaction's GTID event, which MySQL writes before every transaction, an
+// anonymous one with gtid_mode=OFF, in microseconds.
+//
+// With binlog_transaction_compression=ON the rows events of a transaction have no
+// offset at all, so the position is anchored by the GTID event alone; before, such
+// a position was unanchored and needed cdc.allowUnverifiedServer for good.
+func TestSource_Open_RefusesPositionAfterRestoreSameSecond(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dsn        func(t *testing.T) string
+		compressed bool
+	}{
+		{"gtid_mode=OFF", func(*testing.T) string { return testutils.DSN }, false},
+		{"gtid_mode=ON", gtidServerDSN, false},
+		{"gtid_mode=OFF, compressed", func(*testing.T) string { return testutils.DSN }, true},
+		{"gtid_mode=ON, compressed", gtidServerDSN, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := tc.dsn(t)
+			onServer(dsn, func() {
+				ctx := testutils.TestContext(t)
+				is := is.New(t)
+				db := testutils.NewDB(t)
+				const table = "restore_same_second"
+				t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS " + table) })
+
+				toBackupPoint := func() {
+					is.NoErr(db.Exec("DROP TABLE IF EXISTS " + table).Error)
+					is.NoErr(db.Exec("RESET MASTER").Error)
+					is.NoErr(db.Exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, v CHAR(4))").Error)
+					is.NoErr(db.Exec("INSERT INTO " + table + " VALUES (1,'base'),(2,'base'),(3,'base')").Error)
+				}
+				// write inserts two rows on a session whose clock is pinned to ts.
+				write := func(ts int64, v string) {
+					conn, err := db.SqlxDB.Conn(ctx)
+					is.NoErr(err)
+					defer func() {
+						// the connection goes back to the pool: undo the session settings
+						execOn(ctx, is, conn, "SET SESSION TIMESTAMP = DEFAULT")
+						execOn(ctx, is, conn, "SET SESSION binlog_transaction_compression = OFF")
+						conn.Close()
+					}()
+					execOn(ctx, is, conn, fmt.Sprintf("SET SESSION TIMESTAMP = %d", ts))
+					if tc.compressed {
+						execOn(ctx, is, conn, "SET SESSION binlog_transaction_compression = ON")
+					}
+					execOn(ctx, is, conn, "INSERT INTO "+table+" VALUES (4,'"+v+"'),(5,'"+v+"')")
+				}
+				cfg := func() map[string]string {
+					return map[string]string{"tables": "^" + table + "$", "snapshot.enabled": "false"}
+				}
+
+				masterPos := func() (string, uint64) {
+					var f string
+					var o uint64
+					var ignore any
+					is.NoErr(db.Raw("SHOW MASTER STATUS").Row().Scan(&f, &o, &ignore, &ignore, &ignore))
+					return f, o
+				}
+				pinned := time.Now().Unix()
+				toBackupPoint()
+				fileA, offA := masterPos()
+				runCtx, cancel := context.WithCancel(ctx)
+				source, err := openOn(runCtx, is, dsn, cfg(), nil)
+				is.NoErr(err)
+				write(pinned, "aaaa")
+				recs := drainRecords(ctx, is, source)
+				is.True(len(recs) >= 2)
+				pos := recs[len(recs)-1].Position
+				saved := parseTestPosition(is, pos).CdcPosition
+				is.True(saved.Anchor.Anchored())
+				is.True(saved.Anchor.GTIDStart != 0)    // every transaction has a GTID event, anonymous or not
+				is.True(saved.Anchor.GTIDCommitUs != 0) // with a commit time
+				if tc.compressed {
+					is.Equal(saved.Anchor.Start, uint32(0)) // the rows event has no offset: the GTID event is the anchor
+				}
+				killSource(cancel, source)
+
+				toBackupPoint()
+				fileB, offB := masterPos()
+				is.Equal(fileB, fileA) // the same history up to the backup point
+				is.Equal(offB, offA)
+				write(pinned, "bbbb") // the same header, a different commit time
+
+				src2, err := openOn(ctx, is, dsn, cfg(), pos)
+				if err == nil {
+					teardownForCleanup(src2)
+				}
+				var coded *Error
+				is.True(errors.As(err, &coded))
+				is.Equal(coded.Code, CodePositionEventMismatch)
+				is.True(strings.Contains(coded.Message, "committed at") || strings.Contains(coded.Message, "transaction at offset"))
+			})
+		})
+	}
+}
+
+// TestSource_Open_RefusesMidSnapshotPositionAfterRestore: a restart in the middle of
+// a snapshot resumes CDC from the snapshot's start position (P0). P0 used to be the
+// end of the log and named no event, so a same-UUID restore between the snapshot's
+// start and the restart, followed by new writes past P0's offset, resumed CDC in
+// another history and never delivered the changes to the rows already copied. P0 is
+// now in a binlog file the snapshot created, anchored by that file's first event.
+// The restore is modelled the way it looks in the binlog: the binlog starts over
+// (RESET MASTER) and reaches the same file name a second later.
+func TestSource_Open_RefusesMidSnapshotPositionAfterRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dsn  func(t *testing.T) string
+	}{
+		{"gtid_mode=OFF", func(*testing.T) string { return testutils.DSN }},
+		{"gtid_mode=ON", gtidServerDSN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := tc.dsn(t)
+			onServer(dsn, func() {
+				ctx := testutils.TestContext(t)
+				is := is.New(t)
+				db := testutils.NewDB(t)
+				const table = "restore_mid_snapshot"
+				t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS " + table) })
+				cfg := func() map[string]string {
+					return map[string]string{"tables": "^" + table + "$", "snapshot.fetchSize": "2"}
+				}
+
+				toBackupPoint := func() {
+					is.NoErr(db.Exec("DROP TABLE IF EXISTS " + table).Error)
+					is.NoErr(db.Exec("RESET MASTER").Error)
+					is.NoErr(db.Exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, v CHAR(4))").Error)
+					is.NoErr(db.Exec("INSERT INTO " + table + " VALUES (1,'base'),(2,'base'),(3,'base'),(4,'base'),(5,'base')").Error)
+				}
+				toBackupPoint()
+
+				runCtx, cancel := context.WithCancel(ctx)
+				source, err := openOn(runCtx, is, dsn, cfg(), nil)
+				is.NoErr(err)
+				var pos opencdc.Position
+				for i := 0; i < 2; i++ { // part of the snapshot
+					r := readOne(ctx, is, source)
+					is.NoErr(source.Ack(ctx, r[0].Position))
+					pos = r[0].Position
+				}
+				killSource(cancel, source)
+				p := parseTestPosition(is, pos)
+				is.True(p.SnapshotPosition != nil && p.SnapshotPosition.CDCStart != nil)
+				start := p.SnapshotPosition.CDCStart
+				is.True(start.Anchor != nil && start.Anchor.File) // the snapshot's start is anchored to its binlog file
+
+				// The restore: the binlog starts over and reaches the same file name later.
+				time.Sleep(1200 * time.Millisecond)
+				toBackupPoint() // the same history up to the backup point (the same executed GTIDs)
+				is.NoErr(db.Exec("FLUSH BINARY LOGS").Error)
+				var file string
+				var offset uint64
+				var ignore any
+				is.NoErr(db.Raw("SHOW MASTER STATUS").Row().Scan(&file, &offset, &ignore, &ignore, &ignore))
+				is.Equal(file, start.Name)          // the same file name
+				is.Equal(uint32(offset), start.Pos) // and the same offset, a boundary in the new history too
+
+				src2, err := openOn(ctx, is, dsn, cfg(), pos)
+				if err == nil {
+					teardownForCleanup(src2)
+				}
+				var coded *Error
+				is.True(errors.As(err, &coded))
+				is.Equal(coded.Code, CodePositionEventMismatch)
+			})
+		})
+	}
+
+	t.Run("a snapshot start from before anchors is refused unless allowed", func(t *testing.T) {
+		is := is.New(t)
+		// A mid-snapshot position written by #262: a start position with no anchor.
+		_, err := requireAnchorFor(&common.CdcPosition{ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000002", Pos: 157}})
+		var coded *Error
+		is.True(errors.As(err, &coded))
+		is.Equal(coded.Code, CodePositionUnanchored)
+	})
+}
+
+func requireAnchorFor(pos *common.CdcPosition) (bool, error) {
+	err := requireAnchor(pos, false)
+	return err == nil, err
 }

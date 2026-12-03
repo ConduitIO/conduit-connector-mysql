@@ -269,11 +269,24 @@ type EventAnchor struct {
 	// GTIDStart is the offset the transaction's GTID event starts at (gtid_mode=ON,
 	// same file); the position's GTIDSet names the GTID it must hold.
 	GTIDStart uint32 `json:"gtid_start,omitempty"`
+	// GTIDCommitUs is the immediate commit timestamp of that GTID event, in
+	// microseconds. MySQL writes a GTID event before every transaction, an
+	// anonymous one when gtid_mode=OFF, and it carries this timestamp either way,
+	// so it tells two histories apart down to the microsecond and anchors an event
+	// inside a compressed transaction, which has no offset of its own. 0 when the
+	// server does not write it.
+	GTIDCommitUs uint64 `json:"gtid_commit_us,omitempty"`
+	// File marks the anchor of a snapshot's start position: the position points at
+	// the beginning of a binlog file the snapshot created (FLUSH BINARY LOGS), and
+	// the anchor is that file's format description event (Start 4, its timestamp
+	// and server_id), the file's identity. The position's Pos is not the end of
+	// that event.
+	File bool `json:"file,omitempty"`
 }
 
 // Anchored reports whether the anchor can be checked: it names an event offset.
 func (a *EventAnchor) Anchored() bool {
-	return a != nil && (a.Start != 0 || a.GTIDStart != 0)
+	return a != nil && (a.File || a.Start != 0 || a.GTIDStart != 0)
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by
