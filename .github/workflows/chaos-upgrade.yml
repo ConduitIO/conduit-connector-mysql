@@ -89,4 +89,4 @@ jobs:
       - name: Upgrade and downgrade
         env:
           MYSQL_CHAOS_BASE_CHILD: ${{ runner.temp }}/base-child
-        run: go test -v -race -count=1 -timeout 20m -tags chaos -run 'TestSIGKILL_UpgradeDowngrade' ./test/chaos/
+        run: go test -v -race -count=1 -timeout 20m -tags chaos -run 'TestSIGKILL_(UpgradeDowngrade|TypesStrictPositionRefused)' ./test/chaos/

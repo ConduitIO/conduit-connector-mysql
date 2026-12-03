@@ -353,7 +353,10 @@ func TestRestart_TableAddedAfterCDC_Pattern_WarnsOnly(t *testing.T) {
 	source2, err := openSource(runCtx2, is, map[string]string{"tables": "^(crash|late)_rows$"}, got[0].Position)
 	is.NoErr(err)
 	t.Cleanup(func() { teardownForCleanup(source2) })
-	is.True(!strings.Contains(logs2.String(), `"level":"warn"`))
+	// Silent about the table coverage. Legacy mode logs its per-column warnings at
+	// every start by design (types.mode, design "What legacy is"), so the check is
+	// on the coverage warnings, not on every warning.
+	is.True(!strings.Contains(logs2.String(), "mysql.snapshot."))
 }
 
 // Same rule when snapshot.enabled is switched on for a pipeline that has been

@@ -89,6 +89,8 @@ type (
 		startPosition    *common.SnapshotPosition
 		database         string
 		serverID         string
+		// types is the resolved type configuration, nil for legacy.
+		types *typesState
 	}
 )
 
@@ -157,6 +159,7 @@ func (s *snapshotIterator) setupWorkers(ctx context.Context) error {
 			primaryKeys:  primaryKeys,
 			db:           s.config.db,
 			data:         s.data,
+			types:        s.config.types,
 		})
 
 		isTableEmpty, err := worker.fetchStartEnd(ctx)
@@ -215,7 +218,8 @@ func (s *snapshotIterator) ReadN(ctx context.Context, n int) ([]opencdc.Record, 
 	case <-s.t.Dead():
 		if err := s.t.Err(); err != nil && !errors.Is(err, ErrSnapshotIteratorDone) {
 			return nil, fmt.Errorf(
-				"cannot stop snapshot mode, fetchers exited unexpectedly: %w", err)
+				"cannot stop snapshot mode, fetchers exited unexpectedly: %w", err,
+			)
 		}
 		// Invariant 3: hand over to CDC only once every snapshot record is
 		// acked, so a CDC position is never persisted ahead of an unacked
@@ -279,7 +283,8 @@ func (s *snapshotIterator) Teardown(ctx context.Context) error {
 	s.t.Kill(ErrSnapshotIteratorDone)
 	if err := s.t.Err(); err != nil && !errors.Is(err, ErrSnapshotIteratorDone) {
 		return fmt.Errorf(
-			"cannot teardown snapshot mode, fetchers exited unexpectedly: %w", err)
+			"cannot teardown snapshot mode, fetchers exited unexpectedly: %w", err,
+		)
 	}
 
 	// Invariant 7: bound this wait. See DefaultTeardownAckTimeout for why an
@@ -324,7 +329,7 @@ func (s *snapshotIterator) Teardown(ctx context.Context) error {
 func (s *snapshotIterator) buildRecord(d fetchData) (opencdc.Record, error) {
 	s.lastPosition.Snapshots[d.table] = d.position
 
-	pos, err := s.lastPosition.ToSDKPosition()
+	pos, err := s.lastPosition.ToSDKPositionStamped(s.config.types.stampOf())
 	if err != nil {
 		return opencdc.Record{}, fmt.Errorf("failed to build position for table %q: %w", d.table, err)
 	}

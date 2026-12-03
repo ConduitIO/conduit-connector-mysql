@@ -115,7 +115,7 @@ func TestFetchWorkerSingleKey_LogsDoNotContainKeyValues(t *testing.T) {
 			rows: [][]driver.Value{{secretKeyValue + "-min", secretKeyValue + "-max"}},
 		}),
 	}
-	w := &fetchWorkerSingleKey{config: cfg, primaryKey: "id", ordinal: map[string]bool{}, lastPosition: common.TablePositionSingleKey{LastRead: secretKeyValue + "-last"}}
+	w := &fetchWorkerSingleKey{config: cfg, primaryKey: "id", ordinal: map[string]bool{}, unsigned: map[string]bool{}, lastPosition: common.TablePositionSingleKey{LastRead: secretKeyValue + "-last"}}
 
 	empty, err := w.fetchStartEnd(ctx)
 	is.NoErr(err)
@@ -176,7 +176,7 @@ func TestFormatValue_OutOfRangeWarningDoesNotContainValue(t *testing.T) {
 	is := is.New(t)
 	ctx, buf := logCtx()
 
-	s := newSchemaMapper()
+	s := newSchemaMapper(legacyTypes())
 	s.colTypes = map[string]*avroNamedType{"qty": {Name: "qty", avroType: avroType{Type: avro.Int}}}
 
 	for _, v := range []any{int(9876543210123), int64(9876543210123), uint32(4294967295), uint64(9876543210123)} {
@@ -196,7 +196,7 @@ func TestFormatValue_OutOfRangeWarningDoesNotContainValue(t *testing.T) {
 // value that overflows.
 func TestFormatValue_ErrorsDoNotContainTheValue(t *testing.T) {
 	ctx := context.Background()
-	s := newSchemaMapper()
+	s := newSchemaMapper(legacyTypes())
 	s.table = "orders"
 	s.colTypes = map[string]*avroNamedType{"qty": {Name: "qty", avroType: avroType{Type: avro.Long}}}
 

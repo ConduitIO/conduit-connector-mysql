@@ -58,6 +58,9 @@ type harness struct {
 	run   int
 	// batch is the children's SDK batch size; "" for the default.
 	batch string
+	// typesMode and typesAccept are types.mode and types.acceptChangeFrom for
+	// this build's children; "" leaves them unset.
+	typesMode, typesAccept string
 }
 
 type childProc struct {
@@ -97,6 +100,16 @@ func (h *harness) startBinary(bin, park string) *childProc {
 		envPark + "=" + park,
 		envDSN + "=" + testDSN(),
 		envBatch + "=" + h.batch,
+	}
+	if bin == "" {
+		// MYSQL_CHAOS_DEFAULT_TYPES_MODE runs the whole suite in a mode; a test that
+		// sets typesMode itself overrides it.
+		if mode := cmpOrStr(h.typesMode, os.Getenv("MYSQL_CHAOS_DEFAULT_TYPES_MODE")); mode != "" {
+			cmd.Env = append(cmd.Env, envTypesMode+"="+mode)
+		}
+		if h.typesAccept != "" {
+			cmd.Env = append(cmd.Env, envTypesAccept+"="+h.typesAccept)
+		}
 	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -539,4 +552,11 @@ func cdcOrderKey(p *common.CdcPosition) cdcKey {
 		k.offset, k.ordinal = p.ReplayFrom.Pos, p.Compressed.Ordinal
 	}
 	return k
+}
+
+func cmpOrStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

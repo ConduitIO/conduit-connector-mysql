@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,9 @@ func TestAcceptanceV2(t *testing.T) {
 	srcCfg := map[string]string{
 		"dsn":             testutils.DSN,
 		"cdc.disableLogs": "true",
+		// The certified configuration is strict (design, decision 11). CI runs the
+		// suite in both modes: MYSQL_ACCEPTANCE_TYPES_MODE=legacy is the other.
+		"types.mode": cmpOr(os.Getenv("MYSQL_ACCEPTANCE_TYPES_MODE"), "strict"),
 	}
 	destCfg := map[string]string{
 		"dsn": testutils.DSN,
@@ -337,4 +341,11 @@ func decodeData(ctx context.Context, data opencdc.Data, subject string, version 
 		return nil, fmt.Errorf("unmarshal with schema %s:%d: %w", subject, version, err)
 	}
 	return out, nil
+}
+
+func cmpOr(v, def string) string {
+	if v != "" {
+		return v
+	}
+	return def
 }

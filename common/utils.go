@@ -76,6 +76,8 @@ func buildCanalConfig(config CanalConfig) *canal.Config {
 	// Disable dumping
 	cfg.Dump.ExecutionPath = ""
 	cfg.ParseTime = true
+	// DECIMAL values are decoded exactly, not as float64 (#191).
+	cfg.UseDecimal = true
 	return cfg
 }
 

@@ -64,6 +64,10 @@ const (
 	// the same number now names another value and a resume would skip rows. The
 	// source stops instead of resuming.
 	CodeKeyDefinitionChanged = "mysql.snapshot.key_definition_changed"
+	// CodeLossyDecimal: a DECIMAL value reached the source as a floating-point
+	// number, which has already lost digits. The source stops instead of
+	// emitting a rounded value.
+	CodeLossyDecimal = "mysql.types.lossy_decimal"
 
 	// CodeDeleteWithoutPrimaryKey: a delete record targets a table without a
 	// primary key, so it cannot be matched to a row. The write fails instead of
@@ -179,6 +183,9 @@ var ErrSnapshotChunkEmpty = errors.New("snapshot of a non-empty table returned n
 
 // ErrKeyDefinitionChanged is the sentinel for CodeKeyDefinitionChanged.
 var ErrKeyDefinitionChanged = errors.New("snapshot key column definition changed")
+
+// ErrLossyDecimal is the sentinel for CodeLossyDecimal.
+var ErrLossyDecimal = errors.New("decimal value is not exact")
 
 // ErrDeleteWithoutPrimaryKey is the sentinel for CodeDeleteWithoutPrimaryKey.
 var ErrDeleteWithoutPrimaryKey = errors.New("delete from a table without a primary key")

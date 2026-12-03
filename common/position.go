@@ -49,11 +49,27 @@ const (
 	// the column as text and skip rows.
 	SnapshotPositionVersion = 3
 
+	// StrictPositionVersion is stamped on every snapshot and CDC position written
+	// under types.mode=strict, which also carries the "types" stamp. The design
+	// (ConduitIO/conduit docs/design-documents/20261012-mysql-type-semantics.md)
+	// numbered it 3, before mysql#263 took 3 for the number form of ENUM, SET and
+	// BIT keys; the envelope history is therefore:
+	//
+	//	1  CDC positions (legacy mode keeps writing it)
+	//	2  snapshot keys written type-exactly (mysql#206)
+	//	3  ENUM/SET/BIT keys written as their number, with column_type (mysql#263);
+	//	   legacy-mode snapshot positions
+	//	4  the type stamp (strict mode, snapshot and CDC)
+	//
+	// A build that reads up to N refuses a position of a higher version with
+	// ErrPositionVersionUnsupported; strict is the one-way door.
+	StrictPositionVersion = 4
+
 	// CurrentPositionVersion is the highest envelope version this build reads.
 	// Bump it whenever a position-format change is not safely readable by the
 	// previous reader. Absent/0 on read means a legacy pre-version position
 	// (treat as readable, see ParseSDKPosition).
-	CurrentPositionVersion = SnapshotPositionVersion
+	CurrentPositionVersion = StrictPositionVersion
 )
 
 // ErrPositionVersionUnsupported is returned by ParseSDKPosition when a persisted
@@ -72,6 +88,13 @@ type Position struct {
 	Version          int               `json:"version,omitempty"`
 	SnapshotPosition *SnapshotPosition `json:"snapshot_position,omitempty"`
 	CdcPosition      *CdcPosition      `json:"cdc_position,omitempty"`
+
+	// Types is the type configuration the position was written under. It is
+	// present on every position written in strict mode (envelope version 4) and
+	// absent on positions of legacy mode and of every build before it, which are
+	// therefore read as legacy. Additive: a reader that does not know the field
+	// refuses version 4 first.
+	Types *TypesStamp `json:"types,omitempty"`
 }
 
 type SnapshotPosition struct {
@@ -91,7 +114,18 @@ type SnapshotPosition struct {
 // position, when a table's last-read key has a Go type that cannot be encoded
 // type-exactly (see keyvalue.go).
 func (p SnapshotPosition) ToSDKPosition() (opencdc.Position, error) {
-	v, err := json.Marshal(Position{Version: SnapshotPositionVersion, SnapshotPosition: &p})
+	return p.ToSDKPositionStamped(nil)
+}
+
+// ToSDKPositionStamped marshals the position under a type stamp: version 4 with
+// the stamp for strict mode, or, for a nil stamp (legacy mode), the envelope this
+// build always wrote (version 3).
+func (p SnapshotPosition) ToSDKPositionStamped(stamp *TypesStamp) (opencdc.Position, error) {
+	version := SnapshotPositionVersion
+	if stamp != nil {
+		version = StrictPositionVersion
+	}
+	v, err := json.Marshal(Position{Version: version, SnapshotPosition: &p, Types: stamp})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal snapshot position: %w", err)
 	}
@@ -143,7 +177,19 @@ func ParseSDKPosition(p opencdc.Position) (Position, error) {
 		return pos, fmt.Errorf(
 			"%w: position was written with version %d, this connector build supports up to version %d; "+
 				"upgrade the connector to read this position, or clear the connector's position to start a fresh snapshot",
-			ErrPositionVersionUnsupported, pos.Version, CurrentPositionVersion)
+			ErrPositionVersionUnsupported, pos.Version, CurrentPositionVersion,
+		)
+	}
+
+	// A strict position carries its stamp, and only a strict position does. A
+	// stamp with a value this build does not know, or version 4 without a stamp,
+	// is refused rather than read as legacy.
+	if pos.Types != nil {
+		if err := pos.Types.Validate(); err != nil {
+			return pos, fmt.Errorf("invalid position: %w", err)
+		}
+	} else if pos.Version >= StrictPositionVersion {
+		return pos, fmt.Errorf("invalid position: version %d is the strict envelope but it carries no type stamp", pos.Version)
 	}
 
 	return pos, nil
@@ -325,7 +371,17 @@ func (p ReplicationEventPosition) ToMysqlPos() mysql.Position {
 }
 
 func (p CdcPosition) ToSDKPosition() opencdc.Position {
-	v, err := json.Marshal(Position{Version: CDCPositionVersion, CdcPosition: &p})
+	return p.ToSDKPositionStamped(nil)
+}
+
+// ToSDKPositionStamped is like SnapshotPosition.ToSDKPositionStamped: version 4
+// with the stamp in strict mode, version 1 for a nil stamp (legacy mode).
+func (p CdcPosition) ToSDKPositionStamped(stamp *TypesStamp) opencdc.Position {
+	version := CDCPositionVersion
+	if stamp != nil {
+		version = StrictPositionVersion
+	}
+	v, err := json.Marshal(Position{Version: version, CdcPosition: &p, Types: stamp})
 	if err != nil {
 		// This should never happen, all Position structs should be valid.
 		panic(err)

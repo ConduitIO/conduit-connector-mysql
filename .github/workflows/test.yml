@@ -60,6 +60,11 @@ jobs:
       - name: SIGKILL chaos
         run: go test -v -race -count=1 -tags chaos ./test/chaos/
 
+      # The certified configuration is strict (design, decision 11): the same
+      # suite with every child in strict mode.
+      - name: SIGKILL chaos (strict mode)
+        run: MYSQL_CHAOS_DEFAULT_TYPES_MODE=strict go test -v -race -count=1 -tags chaos ./test/chaos/
+
       # The SDK acceptance suite v2 (revision pinned by the SDK in go.mod). The
       # report is the certification evidence: it is deleted first so a stale one
       # can never pass, and it only counts if the run finished and is complete.
@@ -68,6 +73,11 @@ jobs:
           rm -f acceptance-report.json
           CONDUIT_ACCEPTANCE_REPORT="$PWD/acceptance-report.json" \
             go test -v -race -count=1 -run '^TestAcceptanceV2$' .
+
+      # The same suite in legacy mode. The certification covers strict only (the
+      # report above); this run keeps legacy from rotting while it exists.
+      - name: Acceptance suite v2 (legacy mode)
+        run: MYSQL_ACCEPTANCE_TYPES_MODE=legacy go test -v -race -count=1 -run '^TestAcceptanceV2$' .
 
       - name: Check acceptance report
         if: always()

@@ -63,11 +63,32 @@ type SourceConfig struct {
 	// Controls whether the snapshot is done.
 	SnapshotEnabled bool `json:"snapshot.enabled" default:"true"`
 
+	// How values are typed: "strict" or "legacy". In strict mode a nullable column is the Avro union ["null", T] and a NULL is delivered as null, DECIMAL is its exact text, and the position carries a type stamp. In legacy mode a NULL is delivered as the zero value of its type and DECIMAL as a double (the behaviour of every earlier release); it is kept for existing pipelines and removed two releases after types.mode was introduced. A pipeline that resumes from a position takes the mode of the position's stamp (an unstamped position is legacy) and refuses a different setting unless types.acceptChangeFrom names the stamp being replaced. A pipeline with no position and no types.mode runs as legacy with a warning in this release, and is refused in the next one: set types.mode=strict.
+	TypesMode string `json:"types.mode"`
+
+	// How DECIMAL and NUMERIC are delivered: "string" (default in strict mode), the exact decimal text, or "double", which loses digits beyond about 15 significant digits. Legacy mode fixes it to double. The Avro decimal logical type is not offered in this release.
+	TypesDecimal string `json:"types.decimal"`
+
+	// How BIGINT UNSIGNED is delivered: "long" (default), where a value above 2^63-1 stops the source with mysql.types.unsigned_overflow, or "string", the decimal digits. Legacy mode fixes it to long.
+	TypesBigintUnsigned string `json:"types.bigintUnsigned"`
+
+	// Accepts a change of the type configuration against the position's type stamp. Set it to the name of the stamp being replaced, exactly as the refusal (mysql.types.stamp_mismatch) prints it: "legacy" or "strict/string/long". Leave it until a record under the new stamp has been acked; once the position carries the new stamp it matches nothing, so it cannot approve the next change. A change is never accepted while the position is in its snapshot phase.
+	TypesAcceptChangeFrom string `json:"types.acceptChangeFrom"`
+
 	// rawTables holds the table rules as configured, before Open resolves
 	// Tables to concrete table names.
 	rawTables []string
 
 	mysqlCfg *mysql.Config
+}
+
+func (s *SourceConfig) typesInput() typesInput {
+	return typesInput{
+		Mode:             s.TypesMode,
+		Decimal:          s.TypesDecimal,
+		BigintUnsigned:   s.TypesBigintUnsigned,
+		AcceptChangeFrom: s.TypesAcceptChangeFrom,
+	}
 }
 
 func (s *SourceConfig) MysqlCfg() *mysql.Config {
@@ -81,6 +102,10 @@ func (s *SourceConfig) Validate(context.Context) error {
 				"table without a primary key either set tableConfig.<table>.sortingColumn to a column that is NOT NULL and the "+
 				"only column of a primary key or unique index, add a primary key, exclude the table, or set snapshot.enabled=false",
 			"the unsafe snapshot has been removed because it could not record its position or guarantee a consistent read")
+	}
+
+	if err := validateTypesInput(s.typesInput()); err != nil {
+		return err
 	}
 
 	mysqlCfg, err := mysql.ParseDSN(s.DSN)
@@ -114,6 +139,14 @@ type Source struct {
 	config   SourceConfig
 	db       *sqlx.DB
 	iterator common.Iterator
+
+	// types is the resolved type configuration; see resolveTypes.
+	types *typesState
+	// switchedFrom is the stamp being replaced when the operator accepted a
+	// change (rows 6 and 11 of the transition table); the log lines that
+	// follow the change use it.
+	switchedFrom                   string
+	loggedFirstRecord, loggedAcked bool
 }
 
 const (
@@ -204,6 +237,16 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 
 	plan := resolveStartPlan(pos)
 
+	decision, err := resolveTypes(s.config.typesInput(), pos.Types, phaseOf(pos), typesRelease)
+	if err != nil {
+		return err
+	}
+	s.types = newTypesStateForOpen(decision.cfg, phaseOf(pos), s.db, s.config.MysqlCfg().DBName)
+	s.switchedFrom = decision.switchedFrom
+	if err := s.logTypes(ctx, decision, pos); err != nil {
+		return err
+	}
+
 	coverage, err := resolveCoverage(plan, s.config.SnapshotEnabled, s.config.Tables, tablesAreExplicit(s.config.rawTables))
 	if err != nil {
 		return err
@@ -238,6 +281,7 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		// snapshot completed in an earlier run; never run it again.
 		snapshotEnabled: s.config.SnapshotEnabled && plan.mode != startModeCDCResume,
 		coverage:        coverage.carry,
+		types:           s.types,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create snapshot iterator: %w", err)
@@ -307,13 +351,91 @@ func resolveStartPlan(pos common.Position) startPlan {
 }
 
 func (s *Source) ReadN(ctx context.Context, n int) ([]opencdc.Record, error) {
+	recs, err := s.iterator.ReadN(ctx, n)
+	if len(recs) > 0 && s.types != nil {
+		s.types.noteEmitted()
+		if s.switchedFrom != "" && !s.loggedFirstRecord {
+			s.loggedFirstRecord = true
+			sdk.Logger(ctx).Warn().Msgf("types stamp changed from %s to %s: the first record under the new stamp was emitted; "+
+				"keep types.acceptChangeFrom until one is acked", s.switchedFrom, s.types.cfg)
+		}
+	}
 	//nolint:wrapcheck // error already wrapped in iterator
-	return s.iterator.ReadN(ctx, n)
+	return recs, err
 }
 
-func (s *Source) Ack(ctx context.Context, _ opencdc.Position) error {
+func (s *Source) Ack(ctx context.Context, pos opencdc.Position) error {
+	if s.types != nil && len(pos) > 0 {
+		// A position is persisted no earlier than its ack, so only the ack of a
+		// cdc_position lets a restart read one: the overflow remedy depends on it
+		// (typesState.noteCDCAck).
+		if parsed, err := common.ParseSDKPosition(pos); err == nil && parsed.CdcPosition != nil {
+			s.types.noteCDCAck()
+		}
+		if s.switchedFrom != "" && !s.loggedAcked {
+			if parsed, err := common.ParseSDKPosition(pos); err == nil && parsed.Types.Name() == s.types.cfg.String() {
+				s.loggedAcked = true
+				sdk.Logger(ctx).Warn().Msgf("types stamp changed from %s to %s: a record under the new stamp was acked; "+
+					"types.acceptChangeFrom can be removed", s.switchedFrom, s.types.cfg)
+			}
+		}
+	}
 	//nolint:wrapcheck // error already wrapped in iterator
 	return s.iterator.Ack(ctx, opencdc.Position{})
+}
+
+// logTypes logs the resolved type configuration, its warnings, the binlog setting
+// checks and, in strict mode, the nullability of every captured table: what
+// Open checks before any iterator exists.
+func (s *Source) logTypes(ctx context.Context, d typesDecision, pos common.Position) error {
+	l := sdk.Logger(ctx)
+	l.Info().
+		Str("types.mode", d.cfg.Mode).Str("types.decimal", d.cfg.Decimal).Str("types.bigintUnsigned", d.cfg.BigintUnsigned).
+		Str("stamp", pos.Types.Name()).Str("phase", phaseOf(pos).String()).
+		Msg("resolved type configuration")
+	for _, w := range d.warnings {
+		l.Warn().Msg(w)
+	}
+	if d.switchedFrom != "" {
+		l.Warn().Msgf("types stamp will change from %s to %s with the next record", d.switchedFrom, d.cfg)
+	}
+
+	if err := checkBinlogSettings(ctx, s.db, d.cfg, typesRelease); err != nil {
+		return err
+	}
+
+	database := s.config.MysqlCfg().DBName
+	if d.cfg.strict() {
+		// Fail at Open, not at the first record of a table, when a column's
+		// nullability cannot be known.
+		for _, table := range s.config.Tables {
+			cols, err := showColumns(ctx, s.db, database, table)
+			if err != nil {
+				return newError(ErrNullabilityUnavailable, CodeNullabilityUnavailable, "tables",
+					"check that the table exists and the connector's user can read it", "table %q: %v", table, err)
+			}
+			if _, err := s.types.columnNullability(ctx, table, cols); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	l.Warn().Msg(legacyRemoval)
+	warnings, err := legacyColumnWarnings(ctx, s.db, database, s.config.Tables)
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		l.Warn().Msg(w)
+	}
+	if phaseOf(pos) == phaseSnapshot {
+		l.Warn().Msg("this legacy pipeline is still in its snapshot phase (or its snapshot finished and no change event " +
+			"was acked): it cannot be switched to strict in place, and once legacy mode is removed it must be re-snapshotted " +
+			"on a new connector instance; let the snapshot finish and one change event be acked, then switch with " +
+			"types.acceptChangeFrom=legacy")
+	}
+	return nil
 }
 
 func (s *Source) Teardown(ctx context.Context) error {
@@ -557,7 +679,8 @@ func resolveCoverage(plan startPlan, snapshotEnabled bool, tables []string, expl
 					"snapshotted. The tables in `tables` %v are ASSUMED to have been snapshotted but this cannot be "+
 					"verified; if any was added after the pipeline entered CDC its existing rows were never delivered. "+
 					"Tables added from now on are detected. Reset the position to snapshot everything again to clear this warning",
-				CodeTablesUnverified, current)},
+				CodeTablesUnverified, current,
+			)},
 		}, nil
 	}
 
@@ -573,7 +696,8 @@ func resolveCoverage(plan startPlan, snapshotEnabled bool, tables []string, expl
 			"%s: tables %s were adopted from a position written by an older version and could not be verified as "+
 				"snapshotted; if any was added after the pipeline entered CDC its existing rows were never delivered. "+
 				"Reset the position to snapshot everything again to clear this warning",
-			CodeTablesUnverified, unverified))
+			CodeTablesUnverified, unverified,
+		))
 	}
 
 	if !snapshotEnabled {
@@ -611,7 +735,8 @@ func resolveCoverage(plan startPlan, snapshotEnabled bool, tables []string, expl
 				"matched against the %d configured tables. Any table that was added since the pipeline entered CDC has its "+
 				"existing rows NOT snapshotted and never delivered, only changes from now on are (CDC-only). This is logged "+
 				"once. Reset the position to snapshot everything again",
-			CodeTablesAddedAfterCDC, persisted.Count, len(current)))
+			CodeTablesAddedAfterCDC, persisted.Count, len(current),
+		))
 		return decision, nil
 	}
 
@@ -634,7 +759,8 @@ func resolveCoverage(plan startPlan, snapshotEnabled bool, tables []string, expl
 				"hash, the configuration now matches %d), and the difference cannot be named. Any table that was added has "+
 				"its existing rows NOT snapshotted and never delivered, only changes from now on are (CDC-only). This is "+
 				"logged once. Reset the position to snapshot everything again",
-			CodeTablesAddedAfterCDC, persisted.Count, len(current)))
+			CodeTablesAddedAfterCDC, persisted.Count, len(current),
+		))
 		return decision, nil
 	}
 
@@ -654,7 +780,8 @@ func resolveCoverage(plan startPlan, snapshotEnabled bool, tables []string, expl
 		"%s: %s match `tables` but were added after this pipeline entered CDC; their existing rows are NOT "+
 			"snapshotted and will not be delivered, only changes from now on are (CDC-only). This is logged once. "+
 			"Start a new pipeline or reset the position to snapshot them",
-		CodeTablesAddedAfterCDC, fmt.Sprintf("tables %v", added)))
+		CodeTablesAddedAfterCDC, fmt.Sprintf("tables %v", added),
+	))
 	return decision, nil
 }
 

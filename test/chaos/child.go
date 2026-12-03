@@ -44,6 +44,11 @@ const (
 	envTable = "MYSQL_CHAOS_TABLE"
 	envPark  = "MYSQL_CHAOS_PARK"
 	envDSN   = "MYSQL_TEST_DSN"
+	// envTypesMode and envTypesAccept set types.mode and types.acceptChangeFrom
+	// when non-empty. The parent sets them for this build's children only: a
+	// release that predates the settings rejects an unknown parameter.
+	envTypesMode   = "MYSQL_CHAOS_TYPES_MODE"
+	envTypesAccept = "MYSQL_CHAOS_TYPES_ACCEPT"
 	// envBatch is the SDK batch size; 1 stores a position after every record.
 	envBatch = "MYSQL_CHAOS_BATCH"
 )
@@ -120,6 +125,12 @@ func child() error {
 		// snapshot and inside one binlog event.
 		"sdk.batch.size":  batchSize(),
 		"sdk.batch.delay": "100ms",
+	}
+	if v := os.Getenv(envTypesMode); v != "" {
+		cfg["types.mode"] = v
+	}
+	if v := os.Getenv(envTypesAccept); v != "" {
+		cfg["types.acceptChangeFrom"] = v
 	}
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), mysql.Connector.NewSpecification().SourceParams); err != nil {
 		return fmt.Errorf("configure: %w", err)

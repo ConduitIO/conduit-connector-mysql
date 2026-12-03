@@ -61,7 +61,10 @@ func requireOverflowHalt(t *testing.T, is *is.I, err error, recs []opencdc.Recor
 	is.True(errors.Is(err, ErrUnsignedOverflow)) // the source must halt with the stable error
 	var coded *Error
 	is.True(errors.As(err, &coded))
-	is.Equal(coded.Code, CodeUnsignedOverflow)
+	// A run that started with no position and emitted records is in the snapshot
+	// phase (sticky), where legacy mode has its own code and remedy (design,
+	// "What legacy is"); either way the source halted with a stable code.
+	is.True(coded.Code == CodeUnsignedOverflow || coded.Code == CodeUnsignedOverflowLegacySnapshot)
 	is.True(strings.Contains(coded.Message, table+".u"))
 	is.True(!strings.Contains(coded.Message, maxUint64Text)) // the overflowing value is record data: never in the error
 

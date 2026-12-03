@@ -71,6 +71,9 @@ type cdcIteratorConfig struct {
 	// coverage is stamped on every CDC record's position; see
 	// common.TableCoverage.
 	coverage *common.TableCoverage
+
+	// types is the resolved type configuration, nil for legacy.
+	types *typesState
 }
 
 func newCdcIterator(ctx context.Context, config cdcIteratorConfig) (*cdcIterator, error) {
@@ -130,6 +133,10 @@ func (c *cdcIterator) start(ctx context.Context) error {
 		tables,
 		c.config.coverage,
 	)
+	eventHandler.types = c.config.types
+	if eventHandler.types == nil {
+		eventHandler.types = legacyTypes()
+	}
 
 	// Set the handler before the goroutine starts: canal.Close reads it, so a
 	// Close racing a not-yet-scheduled goroutine was a data race.
@@ -293,7 +300,8 @@ func (c *cdcIterator) wrapCanalRunErr() error {
 		"%w: cannot resume cdc replication from binlog file %q at position %d - the binlog is likely "+
 			"purged or expired; increase binlog retention (binlog_expire_logs_seconds) or clear the "+
 			"connector's position to trigger a fresh snapshot: %w",
-		ErrCDCStartPositionUnavailable, name, pos, err)
+		ErrCDCStartPositionUnavailable, name, pos, err,
+	)
 }
 
 func (c *cdcIterator) Teardown(ctx context.Context) error {
@@ -340,6 +348,9 @@ type cdcEventHandler struct {
 
 	tablePrimaryKeys common.TableKeys
 	coverage         *common.TableCoverage
+
+	// types is the type configuration; see typesState.
+	types *typesState
 
 	onRowsChange onRowChangeFn
 
@@ -503,8 +514,8 @@ func (h *cdcEventHandler) buildRecords(
 	compressed *common.CompressedEventRef,
 	firstIndex int,
 ) ([]opencdc.Record, error) {
-	keySchema := newSchemaMapper()
-	payloadSchema := newSchemaMapper()
+	keySchema := newSchemaMapper(h.types)
+	payloadSchema := newSchemaMapper(h.types)
 
 	metadata, err := h.createMetadata(ctx, e, keySchema, payloadSchema)
 	if err != nil {
@@ -545,7 +556,7 @@ func (h *cdcEventHandler) buildRecords(
 			// second resume skips exactly the rows already delivered.
 			Index:         firstIndex + i,
 			TableCoverage: h.coverage,
-		}.ToSDKPosition()
+		}.ToSDKPositionStamped(h.types.cfg.stamp())
 
 		// Every record owns its metadata. The SDK middleware writes schema
 		// subjects and versions into it per record, and its batching
@@ -756,7 +767,8 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 		if !inCompressed {
 			return nil, errResumeEventNotFound(
 				"the saved CDC position names rows event %d of the compressed transaction at %s:%d, but an event at "+
-					"offset %d came first", h.targetCompressed.Ordinal, h.replayPoint.Name, h.replayPoint.Pos, e.Header.LogPos)
+					"offset %d came first", h.targetCompressed.Ordinal, h.replayPoint.Name, h.replayPoint.Pos, e.Header.LogPos,
+			)
 		}
 		if compressed.Ordinal < h.targetCompressed.Ordinal {
 			h.prevPosition = event
@@ -821,7 +833,8 @@ func (h *cdcEventHandler) skipDelivered(e *rowEvent) error {
 		// them, and which is unknown, so halt.
 		return errResumeEventNotFound(
 			"the saved CDC position points at row %d of the binlog event ending at %s:%d, which has %d rows",
-			h.skipRows-1, h.canal.SyncedPosition().Name, e.Header.LogPos, len(e.Rows))
+			h.skipRows-1, h.canal.SyncedPosition().Name, e.Header.LogPos, len(e.Rows),
+		)
 	}
 	e.Rows = e.Rows[h.skipRows:]
 	return nil
@@ -837,7 +850,8 @@ func (h *cdcEventHandler) passedTarget(at common.ReplicationEventPosition) error
 	case h.targetCompressed != nil:
 		return errResumeEventNotFound(
 			"the saved CDC position names rows event %d of the compressed transaction at %s:%d, but the binlog "+
-				"reached %s:%d before it", h.targetCompressed.Ordinal, h.replayPoint.Name, h.replayPoint.Pos, at.Name, at.Pos)
+				"reached %s:%d before it", h.targetCompressed.Ordinal, h.replayPoint.Name, h.replayPoint.Pos, at.Name, at.Pos,
+		)
 	case h.target != nil && at.Compare(*h.target) > 0:
 		h.target = nil
 	}

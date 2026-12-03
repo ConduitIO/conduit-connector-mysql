@@ -45,6 +45,8 @@ type fetchWorkerConfig struct {
 	table        string
 	fetchSize    uint64
 	primaryKeys  common.PrimaryKeys
+	// types is the resolved type configuration, nil for legacy.
+	types *typesState
 }
 
 func newFetchWorker(ctx context.Context, config fetchWorkerConfig) fetchWorker {
@@ -103,6 +105,8 @@ type fetchWorkerSingleKey struct {
 
 	// ordinal: the key is bounded and paged by its number; see ordinalKeyType.
 	ordinal map[string]bool
+	// unsigned: the key columns that are BIGINT UNSIGNED; see bindKeyValue.
+	unsigned map[string]bool
 	// defs holds the column definition of each ordinal key column, saved in the
 	// position and re-checked before every chunk; see checkKeyDefinitions.
 	defs map[string]string
@@ -117,8 +121,8 @@ func newFetchWorkerByKey(
 	return &fetchWorkerSingleKey{
 		primaryKey:    primaryKey,
 		lastPosition:  lastPosition,
-		payloadSchema: newSchemaMapper(),
-		keySchema:     newSchemaMapper(),
+		payloadSchema: newSchemaMapper(config.types),
+		keySchema:     newSchemaMapper(config.types),
 		config:        config,
 	}
 }
@@ -136,6 +140,11 @@ func (w *fetchWorkerSingleKey) fetchStartEnd(ctx context.Context) (isTableEmpty 
 
 	if w.defs, err = keyColumnDefinitions(ctx, w.config.db, w.config.table, []string{w.primaryKey}, w.ordinal); err != nil {
 		return false, err
+	}
+	if w.unsigned == nil { // set only by tests that fake the database
+		if w.unsigned, err = unsignedBigintKeys(ctx, w.config.db, w.config.table, []string{w.primaryKey}); err != nil {
+			return false, err
+		}
 	}
 
 	row, isEmpty, err := getMinMaxValues(ctx, w.primaryKey, w.ordinal[w.primaryKey], w.config)
@@ -279,11 +288,19 @@ type rowsChunk struct {
 func (w *fetchWorkerSingleKey) selectRowsChunk(
 	ctx context.Context, start any, discardFirst bool,
 ) (_ *rowsChunk, err error) {
+	start, err = bindKeyValue(w.unsigned[w.primaryKey], start)
+	if err != nil {
+		return nil, err
+	}
+	end, err := bindKeyValue(w.unsigned[w.primaryKey], w.end)
+	if err != nil {
+		return nil, err
+	}
 	var whereStart any = squirrel.GtOrEq{w.primaryKey: start}
 	if discardFirst {
 		whereStart = squirrel.Gt{w.primaryKey: start}
 	}
-	whereEnd := squirrel.LtOrEq{w.primaryKey: w.end}
+	whereEnd := squirrel.LtOrEq{w.primaryKey: end}
 
 	query, args, err := squirrel.
 		Select(ordinalSelect([]string{w.primaryKey}, w.ordinal)...).
@@ -420,6 +437,8 @@ type fetchWorkerMultipleKey struct {
 	// ordinal: the key columns bounded and paged by their number; see
 	// ordinalKeyType.
 	ordinal map[string]bool
+	// unsigned: see fetchWorkerSingleKey.unsigned.
+	unsigned map[string]bool
 	// defs: see fetchWorkerSingleKey.defs.
 	defs map[string]string
 
@@ -438,8 +457,8 @@ type fetchWorkerByKeysConfig struct {
 func newFetchWorkerByKeys(config fetchWorkerByKeysConfig) fetchWorker {
 	return &fetchWorkerMultipleKey{
 		config:        config,
-		payloadSchema: newSchemaMapper(),
-		keySchema:     newSchemaMapper(),
+		payloadSchema: newSchemaMapper(config.types),
+		keySchema:     newSchemaMapper(config.types),
 	}
 }
 
@@ -454,6 +473,9 @@ func (w *fetchWorkerMultipleKey) fetchStartEnd(ctx context.Context) (tableEmpty 
 	}
 
 	if w.defs, err = keyColumnDefinitions(ctx, w.config.db, w.config.table, w.config.primaryKeys, w.ordinal); err != nil {
+		return false, err
+	}
+	if w.unsigned, err = unsignedBigintKeys(ctx, w.config.db, w.config.table, w.config.primaryKeys); err != nil {
 		return false, err
 	}
 
@@ -652,7 +674,16 @@ func (w *fetchWorkerMultipleKey) selectRowsChunk(
 	// that is larger in one column and not larger in another (issue #189).
 	// The first chunk has nothing to seek past: start is only the table minimum.
 	if discardFirst {
-		stmt = stmt.Where(lexicographicAfter(start))
+		bound := make(common.TablePositionMultipleKey, len(start))
+		copy(bound, start)
+		for i := range bound {
+			v, err := bindKeyValue(w.unsigned[bound[i].KeyName], bound[i].LastRead)
+			if err != nil {
+				return nil, err
+			}
+			bound[i].LastRead = v
+		}
+		stmt = stmt.Where(lexicographicAfter(bound))
 	}
 
 	query, args, err := stmt.
@@ -823,7 +854,8 @@ func getMinMaxValues(
 	}
 	query := fmt.Sprintf(
 		"SELECT MIN(%s) as min_value, MAX(%s) as max_value FROM %s",
-		expr, expr, config.table)
+		expr, expr, config.table,
+	)
 
 	row := config.db.QueryRowxContext(ctx, query)
 	if err := row.StructScan(&scannedRow); err != nil {
