@@ -226,3 +226,35 @@ func TestCDCEventHandler_VerifyStream_FirstEvent(t *testing.T) {
 	is.NoErr(h2.OnPosSynced(hdr, mysql.Position{Name: "binlog.000001", Pos: 600}, nil, false))
 	is.Equal(calls, 1)
 }
+
+// A stream that ends is a lost stream with a stable code, whether it had delivered
+// events or dropped before its first; a purged binlog is not.
+func TestWrapCanalRunErr_StreamLostCode(t *testing.T) {
+	pos := &common.CdcPosition{ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000002", Pos: 123}}
+	for name, tc := range map[string]struct {
+		streamed bool
+		err      error
+		wantLost bool
+	}{
+		"delivering, then dropped":       {streamed: true, err: errors.New("io.ReadFull(header) failed. err EOF"), wantLost: true},
+		"dropped before the first event": {err: errors.New("read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer"), wantLost: true},
+		"purged binlog (1236)":           {err: errors.New("ERROR 1236 (HY000): Could not find first log file name in binary log index file")},
+		"another failure":                {err: errors.New("some other canal failure")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			c := &cdcIterator{position: pos, canalRunErr: tc.err}
+			c.streamed.Store(tc.streamed)
+			err := c.wrapCanalRunErr()
+			if !tc.wantLost {
+				is.True(errors.Is(err, ErrCDCStartPositionUnavailable))
+				return
+			}
+			var coded *Error
+			is.True(errors.As(err, &coded))
+			is.Equal(coded.Code, CodeStreamLost)
+			is.True(coded.Fix != "" && coded.ConfigPath != "")
+			is.True(errors.Is(err, ErrCDCStreamLost))
+		})
+	}
+}

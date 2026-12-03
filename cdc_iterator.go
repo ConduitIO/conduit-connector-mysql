@@ -20,7 +20,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,6 +50,25 @@ var ErrCDCStartPositionUnavailable = errors.New("cdc start position unavailable"
 // the source stops. The source does not reconnect by itself; the restart goes
 // through Open's identity and position checks.
 var ErrCDCStreamLost = errors.New("cdc binlog stream lost")
+
+// isConnectionError reports an error that is the connection itself ending: EOF, a
+// reset, a closed socket, a timeout.
+func isConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ne) {
+		return true
+	}
+	msg := err.Error()
+	for _, s := range []string{"EOF", "connection reset", "broken pipe", "use of closed network connection", "i/o timeout"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // isMissingBinlog reports MySQL error 1236: the requested binlog file or offset is
 // not on the server.
@@ -331,12 +352,12 @@ func (c *cdcIterator) wrapCanalRunErr() error {
 		return pj
 	}
 
-	// A purged binlog is the one server answer that means "the position cannot be
-	// resumed" (MySQL error 1236, below). Anything else that ends the stream, up or
-	// not yet delivering, is a lost stream: go-mysql does not reconnect (see
+	// A stream that was delivering and ended, or a connection that dropped before
+	// its first event, is a lost stream (a purged binlog, MySQL error 1236, is not,
+	// and is reported below): go-mysql does not reconnect (see
 	// common.buildCanalConfig), the source stops, and the restart re-verifies the
 	// server and the saved position before reading.
-	if !isMissingBinlog(err) {
+	if c.streamed.Load() || (!isMissingBinlog(err) && isConnectionError(err)) {
 		return newError(ErrCDCStreamLost, CodeStreamLost, "position",
 			"restart the connector (Conduit's error recovery does): the restart verifies that the server is the one the "+
 				"position was read from and resumes from the last acked position; nothing is skipped and records after it "+
