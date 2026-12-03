@@ -61,6 +61,9 @@ type harness struct {
 	// typesMode and typesAccept are types.mode and types.acceptChangeFrom for
 	// this build's children; "" leaves them unset.
 	typesMode, typesAccept string
+	// refuseUnverified starts this build's children without
+	// cdc.allowUnverifiedServer.
+	refuseUnverified bool
 }
 
 type childProc struct {
@@ -109,6 +112,11 @@ func (h *harness) startBinary(bin, park string) *childProc {
 		}
 		if h.typesAccept != "" {
 			cmd.Env = append(cmd.Env, envTypesAccept+"="+h.typesAccept)
+		}
+		if !h.refuseUnverified {
+			// The upgrade sequences resume positions a release wrote, which do not
+			// name their server. Only this build's children get the setting.
+			cmd.Env = append(cmd.Env, envAllowUnverified+"=1")
 		}
 	}
 	var out bytes.Buffer

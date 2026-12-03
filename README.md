@@ -432,6 +432,17 @@ pipelines:
           # Type: string
           # Required: yes
           tables: ""
+          # Resume from a saved CDC position that does not say which server it
+          # was read from: one written by a version before positions named their
+          # server, or by a server with no @@server_uuid (MariaDB). The source
+          # cannot tell whether such a position belongs to the server the DSN
+          # reaches, and refuses it with mysql.cdc.position_server_unverified
+          # unless this is set. Set it once, only when the DSN reaches the
+          # server the position was read from; positions written afterwards name
+          # the server. A position that names another server is always refused.
+          # Type: bool
+          # Required: no
+          cdc.allowUnverifiedServer: "false"
           # Disables verbose cdc driver logs.
           # Type: bool
           # Required: no

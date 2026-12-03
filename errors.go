@@ -52,6 +52,30 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodeStreamLost: the binlog stream ended (a network drop, the server closed
+	// it) and the source stopped instead of reconnecting by itself. The restart
+	// verifies the server and resumes from the last acked position; nothing is
+	// skipped.
+	CodeStreamLost = "mysql.cdc.stream_lost"
+
+	// CodePositionOtherServer: the saved CDC position was read from another
+	// server than the one the DSN reaches now, so its binlog file and offset
+	// mean nothing here. The source stops instead of resuming at an unrelated
+	// point and skipping or repeating records.
+	CodePositionOtherServer = "mysql.cdc.position_other_server"
+
+	// CodePositionNotInServerHistory: the saved CDC position names a GTID the
+	// server has not executed (GTID_SUBSET against @@gtid_executed is false), or
+	// the server no longer runs with GTIDs. The server is the one the position was
+	// read from by UUID, but it was restored from a backup older than the
+	// position, so the binlog file and offset name a different history.
+	CodePositionNotInServerHistory = "mysql.cdc.position_not_in_server_history"
+
+	// CodePositionServerUnverified: the saved CDC position does not say which
+	// server it was read from (written by a version before server identity, or
+	// the server has no @@server_uuid), so the source cannot tell whether
+	// resuming is safe. It stops unless cdc.allowUnverifiedServer is set.
+	CodePositionServerUnverified = "mysql.cdc.position_server_unverified"
 	// CodeSnapshotChunkEmpty: the snapshot found rows in a table (its MIN and
 	// MAX key exist) but the first chunk of rows returned none, so the key
 	// bounds and the comparison in the paging query disagree. The source stops
@@ -177,6 +201,15 @@ const resumeFix = "this is a connector bug; please report it with the position f
 func errResumeEventNotFound(format string, args ...any) *Error {
 	return newError(ErrResumeEventNotFound, CodeResumeEventNotFound, "position", resumeFix, format, args...)
 }
+
+// ErrPositionOtherServer is the sentinel for CodePositionOtherServer.
+var ErrPositionOtherServer = errors.New("cdc position was read from another server")
+
+// ErrPositionNotInServerHistory is the sentinel for CodePositionNotInServerHistory.
+var ErrPositionNotInServerHistory = errors.New("cdc position is not in the server's executed history")
+
+// ErrPositionServerUnverified is the sentinel for CodePositionServerUnverified.
+var ErrPositionServerUnverified = errors.New("cdc position does not identify its server")
 
 // ErrSnapshotChunkEmpty is the sentinel for CodeSnapshotChunkEmpty.
 var ErrSnapshotChunkEmpty = errors.New("snapshot of a non-empty table returned no rows")

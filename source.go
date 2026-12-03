@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -59,6 +60,9 @@ type SourceConfig struct {
 
 	// Removed. The unsafe snapshot no longer exists: true fails validation with a migration message, false is accepted and ignored. Tables without a primary key need tableConfig.<table>.sortingColumn.
 	UnsafeSnapshot bool `json:"snapshot.unsafe"`
+
+	// Resume from a saved CDC position that does not say which server it was read from: one written by a version before positions named their server, or by a server with no @@server_uuid (MariaDB). The source cannot tell whether such a position belongs to the server the DSN reaches, and refuses it with mysql.cdc.position_server_unverified unless this is set. Set it once, only when the DSN reaches the server the position was read from; positions written afterwards name the server. A position that names another server is always refused.
+	AllowUnverifiedServer bool `json:"cdc.allowUnverifiedServer"`
 
 	// Controls whether the snapshot is done.
 	SnapshotEnabled bool `json:"snapshot.enabled" default:"true"`
@@ -247,6 +251,38 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		return err
 	}
 
+	serverUUID, uuidErr := common.GetServerUUID(ctx, s.db)
+	if uuidErr != nil && !errors.Is(uuidErr, common.ErrNoServerUUID) {
+		return fmt.Errorf("failed to read server uuid: %w", uuidErr)
+	}
+	unnamed := plan.cdcPosition != nil && plan.cdcPosition.ServerUUID == ""
+	plan.cdcPosition, err = verifyPositionServer(plan.cdcPosition, serverUUID, uuidErr, s.config.AllowUnverifiedServer)
+	if err != nil {
+		return err
+	}
+	if unnamed {
+		sdk.Logger(ctx).Warn().Str("code", CodePositionServerUnverified).
+			Msg("resuming a cdc position that does not name its server (cdc.allowUnverifiedServer is set); " +
+				"positions written from now on name the server")
+	}
+
+	gtidMode, err := common.GTIDMode(ctx, s.db)
+	if err != nil {
+		return fmt.Errorf("failed to read gtid mode: %w", err)
+	}
+	gtidOn := strings.EqualFold(gtidMode, "ON")
+	var gtidSet string
+	if gtidOn {
+		if gtidSet, err = common.GTIDExecuted(ctx, s.db); err != nil {
+			return fmt.Errorf("failed to read executed gtids: %w", err)
+		}
+	}
+	if err := verifyPositionGTID(plan.cdcPosition, gtidOn, func(set string) (bool, error) {
+		return common.GTIDSubset(ctx, s.db, set)
+	}); err != nil {
+		return err
+	}
+
 	coverage, err := resolveCoverage(plan, s.config.SnapshotEnabled, s.config.Tables, tablesAreExplicit(s.config.rawTables))
 	if err != nil {
 		return err
@@ -274,6 +310,8 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		database:              s.config.MysqlCfg().DBName,
 		canalRegexes:          canalRegexes,
 		serverID:              serverID,
+		serverUUID:            serverUUID,
+		gtidSet:               gtidSet,
 		mysqlConfig:           s.config.MysqlCfg(),
 		disableCanalLogging:   s.config.DisableLogs,
 		fetchSize:             s.config.FetchSize,

@@ -40,10 +40,16 @@ func TestHostDialer_AllConnectionsIntegration(t *testing.T) {
 	testutils.CreateUserTable(is, db)
 	user1 := testutils.InsertUser(is, db, 1)
 
+	// The connections other hosts made to the server. SHOW GLOBAL STATUS LIKE
+	// 'Connections' counts every attempt from everyone, including the service
+	// container's own health check (`mysqladmin ping` over the socket, every second
+	// in CI), which landed inside the test's window and made it flaky (8 != 7).
+	// performance_schema.hosts keeps a counter per client host, and the health check
+	// is the host "localhost"; the test's source and probe connect over TCP.
 	serverConnections := func() int {
-		var name string
 		var n int
-		is.NoErr(db.SqlxDB.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connections'").Scan(&name, &n))
+		is.NoErr(db.SqlxDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(TOTAL_CONNECTIONS), 0) FROM performance_schema.hosts
+			WHERE HOST IS NOT NULL AND HOST <> 'localhost'`).Scan(&n))
 		return n
 	}
 	serverConnections() // warm the helper pool so the probe itself dials nothing new

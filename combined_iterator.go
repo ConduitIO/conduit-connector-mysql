@@ -46,6 +46,8 @@ type combinedIteratorConfig struct {
 	database              string
 	canalRegexes          []string
 	serverID              string
+	serverUUID            string
+	gtidSet               string // @@gtid_executed when gtid_mode=ON
 	mysqlConfig           *mysqldriver.Config
 	disableCanalLogging   bool
 	snapshotEnabled       bool
@@ -70,6 +72,9 @@ func newCombinedIterator(
 		startPosition:       config.startCdcPosition,
 		coverage:            config.coverage,
 		types:               config.types,
+		serverUUID:          config.serverUUID,
+		serverID:            parseServerID(config.serverID),
+		gtidSet:             config.gtidSet,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cdc iterator: %w", err)
