@@ -76,6 +76,18 @@ type cdcIteratorConfig struct {
 	// CDC position and checked again whenever the binlog stream connects. Empty
 	// when the server has none.
 	serverUUID string
+
+	// serverID is @@server_id of the server being read. The binlog stream
+	// names the server that sends it in the header of every event, so the
+	// stream connection itself is checked against it (see OnRotate).
+	serverID uint32
+
+	// gtidSet is @@gtid_executed read at Open when the server runs with
+	// gtid_mode=ON (empty otherwise): the GTID set of the position a fresh
+	// snapshot starts CDC from. Read before the snapshot's table lock, so it can
+	// only be smaller than the set at that position, which is the safe side of a
+	// GTID_SUBSET check.
+	gtidSet string
 }
 
 func newCdcIterator(ctx context.Context, config cdcIteratorConfig) (*cdcIterator, error) {
@@ -110,6 +122,7 @@ func (c *cdcIterator) obtainStartPosition() error {
 			Pos:  masterPos.Pos,
 		},
 		ServerUUID: c.config.serverUUID,
+		GTIDSet:    c.config.gtidSet,
 	}
 
 	return nil
@@ -137,8 +150,10 @@ func (c *cdcIterator) start(ctx context.Context) error {
 		c.config.coverage,
 	)
 	eventHandler.serverUUID = c.config.serverUUID
+	eventHandler.serverID = c.config.serverID
+	eventHandler.gtid = startPosition.GTIDSet
 	eventHandler.uuidOf = func(ctx context.Context) (string, error) {
-		return common.GetServerUUID(ctx, c.config.db)
+		return common.FreshServerUUID(ctx, c.config.mysqlConfig)
 	}
 
 	// Set the handler before the goroutine starts: canal.Close reads it, so a
@@ -180,6 +195,7 @@ func (c *cdcIterator) getStartPosition() (common.CdcPosition, error) {
 			Pos:  masterPos.Pos,
 		},
 		ServerUUID: c.config.serverUUID,
+		GTIDSet:    c.config.gtidSet,
 	}, nil
 }
 
@@ -356,7 +372,12 @@ type cdcEventHandler struct {
 	// see OnRotate. uuidOf reads the server's current one, nil in tests that
 	// do not exercise it.
 	serverUUID string
-	uuidOf     func(context.Context) (string, error)
+	serverID   uint32
+	// gtid is the GTID of the transaction the events being handled belong to: the
+	// last GTID event seen, or the saved position's until one arrives (a resume
+	// can start after the transaction's GTID event). Stamped on every record.
+	gtid   string
+	uuidOf func(context.Context) (string, error)
 
 	onRowsChange onRowChangeFn
 
@@ -563,6 +584,7 @@ func (h *cdcEventHandler) buildRecords(
 			Index:         firstIndex + i,
 			TableCoverage: h.coverage,
 			ServerUUID:    h.serverUUID,
+			GTIDSet:       h.gtid,
 		}.ToSDKPosition()
 
 		// Every record owns its metadata. The SDK middleware writes schema
@@ -867,6 +889,13 @@ func (h *cdcEventHandler) passedTarget(at common.ReplicationEventPosition) error
 // still name an event inside a compressed transaction: the BEGIN and commit of
 // such a transaction are inside it and carry no offset.
 func (h *cdcEventHandler) OnGTID(header *replication.EventHeader, gtid mysql.BinlogGTIDEvent) error {
+	// An anonymous GTID event (GNO 0, all-zero SID) is what a server with
+	// gtid_mode=OFF writes before every transaction; it names nothing.
+	if ev, ok := gtid.(*replication.GTIDEvent); ok && ev.GNO != 0 {
+		if next, err := ev.GTIDNext(); err == nil {
+			h.gtid = strings.Join(strings.Fields(next.String()), "")
+		}
+	}
 	if _, ok := gtid.(*replication.GTIDEvent); !ok || header == nil || header.LogPos == 0 {
 		// MariaDB has no compressed transactions of this kind; its replay
 		// point stays the last synced position.
@@ -902,10 +931,22 @@ func (h *cdcEventHandler) OnPosSynced(header *replication.EventHeader, pos mysql
 
 // OnRotate runs for every binlog stream connection, which starts with a
 // rotate event that has no timestamp, and again after each reconnect canal
-// makes by itself. It confirms the server behind the DSN is still the one the
-// positions are bound to; see checkServerUnchanged.
+// makes by itself. It confirms the server on the other end of this stream is
+// still the one the positions are bound to, two ways:
+//
+//   - the header of that very event names the server that sent it (its
+//     @@server_id), which is read off the stream connection itself, so a pooled
+//     SQL connection that still reaches the old primary cannot hide a failover;
+//   - @@server_uuid, read over a connection dialled for the purpose, not the
+//     pool (see checkServerUnchanged).
 func (h *cdcEventHandler) OnRotate(header *replication.EventHeader, _ *replication.RotateEvent) error {
-	if header == nil || header.Timestamp != 0 || h.uuidOf == nil {
+	if header == nil || header.Timestamp != 0 {
+		return nil
+	}
+	if err := checkStreamServer(header.ServerID, h.serverID); err != nil {
+		return err
+	}
+	if h.uuidOf == nil {
 		return nil
 	}
 	return checkServerUnchanged(context.WithoutCancel(h.logCtx), h.uuidOf, h.serverUUID)

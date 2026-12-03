@@ -44,6 +44,9 @@ const (
 	envTable = "MYSQL_CHAOS_TABLE"
 	envPark  = "MYSQL_CHAOS_PARK"
 	envDSN   = "MYSQL_TEST_DSN"
+	// envAllowUnverified, "1", sets cdc.allowUnverifiedServer when the build
+	// has it.
+	envAllowUnverified = "MYSQL_CHAOS_ALLOW_UNVERIFIED"
 	// envBatch is the SDK batch size; 1 stores a position after every record.
 	envBatch = "MYSQL_CHAOS_BATCH"
 )
@@ -116,14 +119,21 @@ func child() error {
 		"tables":             "^" + os.Getenv(envTable) + "$",
 		"snapshot.fetchSize": "50",
 		"cdc.disableLogs":    "true",
-		// The upgrade tests resume positions a release wrote, which do not
-		// name their server (see mysql.CodePositionServerUnverified). The
-		// DSN is the one server of the run.
-		"cdc.allowUnverifiedServer": "true",
 		// Small batches, so kills land between stored positions inside the
 		// snapshot and inside one binlog event.
 		"sdk.batch.size":  batchSize(),
 		"sdk.batch.delay": "100ms",
+	}
+	// A release-written position does not name its server and is refused
+	// (mysql.cdc.position_server_unverified) unless the operator allows it. The
+	// parent sets envAllowUnverified for children of this build only. The
+	// parameter is added only if this build has it: the same harness is copied
+	// into the release's source for the upgrade test, which does not, and
+	// rejects an unknown parameter.
+	if os.Getenv(envAllowUnverified) == "1" {
+		if _, ok := mysql.Connector.NewSpecification().SourceParams["cdc.allowUnverifiedServer"]; ok {
+			cfg["cdc.allowUnverifiedServer"] = "true"
+		}
 	}
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), mysql.Connector.NewSpecification().SourceParams); err != nil {
 		return fmt.Errorf("configure: %w", err)

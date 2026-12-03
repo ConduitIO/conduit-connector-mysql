@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"github.com/conduitio/conduit-commons/dialer"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -162,6 +163,57 @@ func GetServerUUID(ctx context.Context, db *sqlx.DB) (string, error) {
 		return "", ErrNoServerUUID
 	}
 	return uuid, nil
+}
+
+// GTIDMode returns @@gtid_mode ("ON", "OFF", ...), or "" for a server that has
+// none (MariaDB, unknown system variable 1193).
+func GTIDMode(ctx context.Context, db *sqlx.DB) (string, error) {
+	var mode string
+	if err := db.QueryRowxContext(ctx, "SELECT @@gtid_mode").Scan(&mode); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1193 {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to read @@gtid_mode: %w", err)
+	}
+	return mode, nil
+}
+
+// GTIDExecuted returns @@GLOBAL.gtid_executed, whitespace removed.
+func GTIDExecuted(ctx context.Context, db *sqlx.DB) (string, error) {
+	var set string
+	if err := db.QueryRowxContext(ctx, "SELECT @@GLOBAL.gtid_executed").Scan(&set); err != nil {
+		return "", fmt.Errorf("failed to read @@gtid_executed: %w", err)
+	}
+	return strings.Join(strings.Fields(set), ""), nil
+}
+
+// GTIDSubset reports whether every GTID in set is in the server's
+// @@gtid_executed, as the server itself evaluates GTID_SUBSET.
+func GTIDSubset(ctx context.Context, db *sqlx.DB, set string) (bool, error) {
+	var ok bool
+	if err := db.QueryRowxContext(ctx, "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)", set).Scan(&ok); err != nil {
+		return false, fmt.Errorf("failed to evaluate GTID_SUBSET: %w", err)
+	}
+	return ok, nil
+}
+
+// FreshServerUUID reads @@server_uuid over a connection opened for this one
+// query, never over a pooled one. A pooled connection stays open to whatever
+// answered when it was dialled, so after a DNS or VIP failover it keeps naming
+// the old server while a new connection reaches the new one. The connection is
+// dialled the way every other connection of the connector is (host dialer
+// included) and closed before returning.
+func FreshServerUUID(ctx context.Context, cfg *mysql.Config) (string, error) {
+	db, err := OpenConfig(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+
+	return GetServerUUID(ctx, db)
 }
 
 // PrimaryKeys contains all possible primary keys that a table can have. The

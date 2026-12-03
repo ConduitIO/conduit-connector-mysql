@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -249,4 +250,60 @@ func releaseResnapshotted(t *testing.T, h *harness, baseRuns map[int]bool) bool 
 		}
 	}
 	return false
+}
+
+// TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting: a position the release
+// wrote does not name its server, so this build must stop at Open with
+// mysql.cdc.position_server_unverified unless cdc.allowUnverifiedServer is set,
+// and must not deliver a record. It is the other half of the upgrade sequences,
+// which set the parameter for this build's children.
+func TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting(t *testing.T) {
+	baseChild := os.Getenv(envBaseChild)
+	if baseChild == "" {
+		t.Skip(envBaseChild + " is not set; the nightly chaos-upgrade workflow builds it")
+	}
+	db, err := sql.Open("mysql", testDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	h := &harness{t: t, dir: t.TempDir(), table: "chaos_unnamed_pos", db: db, batch: "1"}
+	h.exec("DROP TABLE IF EXISTS " + h.table)
+	h.exec("CREATE TABLE " + h.table + " (id BIGINT NOT NULL PRIMARY KEY, v VARCHAR(32) NOT NULL)")
+	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+h.table) })
+
+	// The release stores the position of row 1 in change capture, then is killed.
+	c := h.startBinary(baseChild, "store_id:1")
+	h.waitMarker(c, openedFile, "open its source")
+	h.insertRange(1, 1)
+	h.waitMarker(c, parkedFile, "park")
+	h.kill(c)
+	h.insertRange(2, 3)
+	before := len(h.ledger())
+
+	// This build, without the setting, refuses the position.
+	h.refuseUnverified = true
+	c = h.start("")
+	select {
+	case err := <-c.done:
+		if err == nil {
+			t.Fatalf("this build resumed a position that names no server, without cdc.allowUnverifiedServer\n%s", c.log.String())
+		}
+	case <-time.After(60 * time.Second):
+		_ = c.cmd.Process.Kill()
+		t.Fatalf("this build neither started nor refused the position within 60s\n%s", c.log.String())
+	}
+	if !strings.Contains(c.log.String(), "mysql.cdc.position_server_unverified") {
+		t.Fatalf("this build stopped, but not with mysql.cdc.position_server_unverified:\n%s", c.log.String())
+	}
+	if after := len(h.ledger()); after != before {
+		t.Fatalf("this build delivered %d records before refusing the position", after-before)
+	}
+
+	// With the setting it resumes and delivers exactly the rows after row 1.
+	h.refuseUnverified = false
+	c = h.start("")
+	h.waitLedgerHas(c, 3)
+	h.kill(c)
 }

@@ -38,8 +38,24 @@ explicit, loudly named opt-in.
 - A failure to read the UUID stops `Open`. It is never treated as "same".
 - The binlog stream reconnects by itself, to whatever the DSN's address reaches, and continues from the last file
   and offset it read. A failover between two connections is the same silent skip with no restart. The event
-  handler checks `@@server_uuid` on every connection (the fake rotate event with no timestamp that starts each
-  stream) and halts with `mysql.cdc.position_other_server` when it changed.
+  handler checks on every connection (the fake rotate event with no timestamp that starts each stream), and halts
+  with `mysql.cdc.position_other_server` when either check fails:
+  1. The header of that event names the server that sent it (its `@@server_id`), compared with the `@@server_id`
+     read at `Open`. This is read off the stream connection itself, so a pooled SQL connection that still reaches the
+     old primary cannot hide a failover (review of #262: the first version read `@@server_uuid` over the pool, which
+     after a DNS or VIP failover keeps answering for the old server). Servers of one topology have distinct
+     `server_id`s.
+  2. `@@server_uuid`, read over a connection dialled for the purpose (`common.FreshServerUUID`), never over the pool.
+  Residual: the fresh connection is a second TCP connection to the same address, not the stream's own; the stream
+  check (1) is the one made on the stream, and it needs the servers to have distinct `server_id`s.
+- **GTID check (backup restore, review of #262).** With `gtid_mode=ON`, positions carry `gtid_set`: the GTID of the
+  record's transaction (the last GTID event the handler saw, or the saved position's until one arrives, because a
+  resume can start after the transaction's GTID event), and `@@gtid_executed` for the position a snapshot starts CDC
+  from. `Open` refuses unless `GTID_SUBSET(gtid_set, @@GLOBAL.gtid_executed)` holds, with
+  `mysql.cdc.position_not_in_server_history`, and also when the saved position has a set and the server no longer
+  runs with GTIDs. A server restored from a backup older than the position keeps its `@@server_uuid` and its binlog
+  file names, but not the transactions it had executed. Anonymous GTID events (what `gtid_mode=OFF` writes) are not
+  stamped. Positions without `gtid_set` are not checked by this.
 - The position version is not bumped: the field is additive like `replay_from`, `compressed` and `table_coverage`.
   A bump would only make the previous release refuse the new positions, and it would refuse them for no reason it
   could state.
@@ -51,9 +67,10 @@ explicit, loudly named opt-in.
    check could ever matter in, because every position written before this change has no UUID.
 2. **Bump the position version so the previous release refuses new positions.** Rejected, see Decision: it breaks
    rollback without protecting anything, since the previous release reads the field as unknown either way.
-3. **Record the executed GTID set and check it with `GTID_SUBSET`.** Stronger (it also catches a restore of the
-   same server from an older backup), but it needs `gtid_mode=ON`, which the connector does not require, and a
-   GTID per record that canal only reports when it syncs by GTID. Not decided here; see Remaining.
+3. **Record the executed GTID set for every record and check it with `GTID_SUBSET`.** The cumulative set per record
+   needs canal to track it, which it does only when it syncs by GTID. Adopted in a lighter form: the GTID of the
+   record's own transaction (from the GTID event the handler already sees) and `@@gtid_executed` at the position a
+   snapshot starts CDC from; see Decision, the GTID check.
 4. **Compare `@@server_id`.** Rejected: it is configured, not generated, and replicas commonly keep a copy of the
    primary's value after a restore.
 
@@ -68,7 +85,9 @@ explicit, loudly named opt-in.
 | `@@server_uuid` cannot be read (connection error, privilege) | `Open` fails; on a reconnect the handler halts. |
 | Managed service changes `server_uuid` on maintenance without a data change | Refused. The fix is to clear the position (snapshot again), the same as for any other server. A setting that accepted a changed UUID would stay on and disable the check for good, so there is none. |
 | Position from an earlier version | Refused with the unverified code; resumes with `cdc.allowUnverifiedServer`. Test: `TestSource_Open_ResumesPositionWrittenBeforeServerIdentity`. |
-| Same server restored from an older backup, same UUID | Not detected here, see Remaining. |
+| Same server restored from an older backup, same UUID, `gtid_mode=ON` | `mysql.cdc.position_not_in_server_history`. Test: `TestSource_Open_RefusesPositionAheadOfRestoredServer` (RESET MASTER keeps the UUID and empties the executed set). |
+| Same, `gtid_mode=OFF` | Not detected yet: ConduitIO/conduit-connector-mysql#266 (event fingerprint at the saved offset). |
+| Restore, then enough new writes that the saved GTID's number is executed again | Not detected by the GTID check: the number is in the set but names a different transaction. Same gap as above, closed by #266. |
 | Downgrade to the previous release | The position is read as before; the previous release ignores `server_uuid` and drops it on its next write. The check is lost, nothing else changes. |
 
 ## Upgrade and rollback
@@ -85,7 +104,13 @@ Both codes are stable error codes with the config path and a fix. The unverified
 
 ## Remaining
 
-A restore of the same server (same UUID) from a backup older than the saved position puts the server on an earlier
-point of the same timeline. If the saved file still exists with a shorter content the resume fails with error 1236;
-if the file has grown past the saved offset by different writes, it does not fail. Closing that needs the GTID set
-(alternative 3) or a check that the saved offset is an event boundary (#240, check 3). It is not in this change.
+- `gtid_mode=OFF`: a same-UUID restore from a backup older than the saved position, with the saved file grown past
+  the offset by different writes and the offset on an event boundary, is not detected. ConduitIO/conduit-connector-mysql#266
+  carries it (a fingerprint of the event that ends at the saved offset: its start, CRC32 and timestamp, checked on
+  resume). The server itself already refuses an offset that is not an event boundary, a missing file and an offset
+  past the end (`ERROR 1236`, checked on 8.0.39 in the review). Under the October rules this is not an accepted
+  limitation; only DeVaris can defer it.
+- With GTIDs, the same restore followed by enough writes to execute the saved GTID number again.
+- MariaDB has no `@@server_uuid`; its positions stay unnamed and need `cdc.allowUnverifiedServer`, so the check is
+  off there. The stream check (`server_id`) still applies. Binding MariaDB to `@@server_id` + `@@gtid_domain_id` is
+  not done; MariaDB is not a verified platform for CDC here (README).

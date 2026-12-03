@@ -27,6 +27,7 @@ services:
   db2:
     container_name: mysql_db2
     image: mysql:8.0.39
+    command: --server-id=2
     environment:
       MYSQL_DATABASE: meroxadb
       MYSQL_USER: meroxauser
@@ -34,6 +35,27 @@ services:
       MYSQL_ROOT_PASSWORD: meroxaadmin
     ports:
       - '3307:3306'
+    networks:
+      - main
+    healthcheck:
+      test: ['CMD', 'mysqladmin', 'ping', '-h', 'localhost']
+      interval: 1s
+      timeout: 20s
+      retries: 30
+
+  # A server with GTIDs on, for the GTID checks of the position
+  # (MYSQL_TEST_DSN_GTID=root:meroxaadmin@tcp(127.0.0.1:3310)/meroxadb).
+  db3:
+    container_name: mysql_db3
+    image: mysql:8.0.39
+    command: --gtid-mode=ON --enforce-gtid-consistency=ON --server-id=3
+    environment:
+      MYSQL_DATABASE: meroxadb
+      MYSQL_USER: meroxauser
+      MYSQL_PASSWORD: meroxapass
+      MYSQL_ROOT_PASSWORD: meroxaadmin
+    ports:
+      - '3310:3306'
     networks:
       - main
     healthcheck:

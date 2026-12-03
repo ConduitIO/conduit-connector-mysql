@@ -54,6 +54,16 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      # A server with GTIDs on, for the GTID checks of the position
+      # (server_identity_integration_test.go). Service containers cannot take
+      # server arguments, so it is started here.
+      - name: Start a server with GTIDs
+        run: |
+          docker run -d --name mysql-gtid -p 3310:3306 \
+            -e MYSQL_ROOT_PASSWORD=meroxaadmin -e MYSQL_DATABASE=meroxadb \
+            mysql:8.0.39 --gtid-mode=ON --enforce-gtid-consistency=ON --server-id=3
+          until docker exec mysql-gtid mysql -uroot -pmeroxaadmin meroxadb -e 'select 1' >/dev/null 2>&1; do sleep 1; done
+
       - name: Property tests are named for the nightly run
         # property-nightly.yml selects its long run with -run Property; this
         # fails when a rapid test would be left out. See
@@ -69,6 +79,8 @@ jobs:
         # with many more.
         env:
           RAPID_CHECKS: "100"
+          MYSQL_TEST_DSN2: "root:meroxaadmin@tcp(127.0.0.1:3307)/meroxadb"
+          MYSQL_TEST_DSN_GTID: "root:meroxaadmin@tcp(127.0.0.1:3310)/meroxadb"
         run: go test -v -race -count=1 -skip '^TestAcceptanceV2$' ./...
 
       # Kills the source as a real process (SIGKILL) at chosen points and

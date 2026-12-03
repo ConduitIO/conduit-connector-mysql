@@ -58,6 +58,13 @@ const (
 	// point and skipping or repeating records.
 	CodePositionOtherServer = "mysql.cdc.position_other_server"
 
+	// CodePositionNotInServerHistory: the saved CDC position names a GTID the
+	// server has not executed (GTID_SUBSET against @@gtid_executed is false), or
+	// the server no longer runs with GTIDs. The server is the one the position was
+	// read from by UUID, but it was restored from a backup older than the
+	// position, so the binlog file and offset name a different history.
+	CodePositionNotInServerHistory = "mysql.cdc.position_not_in_server_history"
+
 	// CodePositionServerUnverified: the saved CDC position does not say which
 	// server it was read from (written by a version before server identity, or
 	// the server has no @@server_uuid), so the source cannot tell whether
@@ -175,6 +182,9 @@ func errResumeEventNotFound(format string, args ...any) *Error {
 
 // ErrPositionOtherServer is the sentinel for CodePositionOtherServer.
 var ErrPositionOtherServer = errors.New("cdc position was read from another server")
+
+// ErrPositionNotInServerHistory is the sentinel for CodePositionNotInServerHistory.
+var ErrPositionNotInServerHistory = errors.New("cdc position is not in the server's executed history")
 
 // ErrPositionServerUnverified is the sentinel for CodePositionServerUnverified.
 var ErrPositionServerUnverified = errors.New("cdc position does not identify its server")

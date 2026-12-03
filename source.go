@@ -223,6 +223,23 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 				"positions written from now on name the server")
 	}
 
+	gtidMode, err := common.GTIDMode(ctx, s.db)
+	if err != nil {
+		return fmt.Errorf("failed to read gtid mode: %w", err)
+	}
+	gtidOn := strings.EqualFold(gtidMode, "ON")
+	var gtidSet string
+	if gtidOn {
+		if gtidSet, err = common.GTIDExecuted(ctx, s.db); err != nil {
+			return fmt.Errorf("failed to read executed gtids: %w", err)
+		}
+	}
+	if err := verifyPositionGTID(plan.cdcPosition, gtidOn, func(set string) (bool, error) {
+		return common.GTIDSubset(ctx, s.db, set)
+	}); err != nil {
+		return err
+	}
+
 	coverage, err := resolveCoverage(plan, s.config.SnapshotEnabled, s.config.Tables, tablesAreExplicit(s.config.rawTables))
 	if err != nil {
 		return err
@@ -251,6 +268,7 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		canalRegexes:          canalRegexes,
 		serverID:              serverID,
 		serverUUID:            serverUUID,
+		gtidSet:               gtidSet,
 		mysqlConfig:           s.config.MysqlCfg(),
 		disableCanalLogging:   s.config.DisableLogs,
 		fetchSize:             s.config.FetchSize,

@@ -232,6 +232,16 @@ type CdcPosition struct {
 	// ignore the field and drop it on their next write. See
 	// docs/design-documents/20261204-cdc-position-server-identity.md.
 	ServerUUID string `json:"server_uuid,omitempty"`
+
+	// GTIDSet is a GTID set the server had executed when the position was read:
+	// the GTID of the event's transaction on a CDC record, @@gtid_executed for the
+	// position a snapshot starts CDC from. Empty when the server runs without
+	// GTIDs. A restart refuses the position unless GTID_SUBSET(GTIDSet,
+	// @@gtid_executed) holds (mysql.cdc.position_not_in_server_history), which
+	// catches a server restored from a backup older than the position: it keeps
+	// its @@server_uuid and its binlog file names, so neither tells it apart.
+	// Additive; see ServerUUID.
+	GTIDSet string `json:"gtid_set,omitempty"`
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by

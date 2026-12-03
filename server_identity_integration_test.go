@@ -18,12 +18,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
+	"sync"
 	"testing"
 
+	"github.com/conduitio-labs/conduit-connector-mysql/common"
 	testutils "github.com/conduitio-labs/conduit-connector-mysql/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/matryer/is"
 )
 
@@ -213,4 +218,214 @@ func TestSource_Open_ServerIdentityStamping(t *testing.T) {
 		}
 	}
 	is.True(sawSnapshot && sawCDC)
+}
+
+// failoverProxy is a TCP endpoint whose target can be switched, standing in for a
+// DNS name or VIP that moves to another server. Connections already open stay
+// with the target they were dialled to, as they do after a real failover.
+type failoverProxy struct {
+	ln     net.Listener
+	mu     sync.Mutex
+	target string
+	conns  []net.Conn
+}
+
+func newFailoverProxy(t *testing.T, target string) *failoverProxy {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &failoverProxy{ln: ln, target: target}
+	t.Cleanup(func() {
+		ln.Close()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, c := range p.conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			target := p.target
+			p.mu.Unlock()
+			up, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", target)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.conns = append(p.conns, c, up)
+			p.mu.Unlock()
+			go func() { _, _ = io.Copy(up, c); up.Close() }()
+			go func() { _, _ = io.Copy(c, up); c.Close() }()
+		}
+	}()
+	return p
+}
+
+func (p *failoverProxy) addr() string { return p.ln.Addr().String() }
+
+func (p *failoverProxy) switchTo(target string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.target = target
+}
+
+// TestFreshServerUUID_SeesFailoverThroughStalePool is the regression test for the
+// review of #262. The pool holds a connection dialled before the failover; it
+// keeps answering with the old server's UUID. The reconnect check must read the
+// UUID on a connection dialled after, and refuse.
+func TestFreshServerUUID_SeesFailoverThroughStalePool(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+
+	cfgA, err := mysqldriver.ParseDSN(testutils.DSN)
+	is.NoErr(err)
+	cfgB, err := mysqldriver.ParseDSN(secondServerDSN())
+	is.NoErr(err)
+
+	proxy := newFailoverProxy(t, cfgA.Addr)
+	viaProxy := cfgA.Clone()
+	viaProxy.Addr = proxy.addr()
+
+	pool, err := common.OpenConfig(ctx, viaProxy)
+	is.NoErr(err)
+	defer pool.Close()
+	pool.SetMaxIdleConns(1)
+
+	uuidA, err := common.GetServerUUID(ctx, pool) // the pool now holds a connection to A
+	is.NoErr(err)
+
+	proxy.switchTo(cfgB.Addr) // the failover
+
+	stale, err := common.GetServerUUID(ctx, pool)
+	is.NoErr(err)
+	is.Equal(stale, uuidA) // the pool still reaches A: what the old check asked
+
+	fresh, err := common.FreshServerUUID(ctx, viaProxy)
+	is.NoErr(err)
+	is.True(fresh != uuidA) // a connection dialled now reaches B
+
+	uuidOf := func(ctx context.Context) (string, error) { return common.FreshServerUUID(ctx, viaProxy) }
+	err = checkServerUnchanged(ctx, uuidOf, uuidA)
+	var coded *Error
+	is.True(errors.As(err, &coded))
+	is.Equal(coded.Code, CodePositionOtherServer)
+
+	// What the old check did: ask the pool. It passed.
+	poolUUIDOf := func(ctx context.Context) (string, error) { return common.GetServerUUID(ctx, pool) }
+	is.NoErr(checkServerUnchanged(ctx, poolUUIDOf, uuidA))
+}
+
+// gtidServerDSN is a server running with gtid_mode=ON (test/docker-compose.yml,
+// service db3). The tests that need one are skipped without it.
+func gtidServerDSN(t *testing.T) string {
+	t.Helper()
+	v := os.Getenv("MYSQL_TEST_DSN_GTID")
+	if v == "" {
+		t.Skip("MYSQL_TEST_DSN_GTID is not set (a server with gtid_mode=ON)")
+	}
+	return v
+}
+
+// onServer runs fn with the test helpers pointed at dsn.
+func onServer(dsn string, fn func()) {
+	old := testutils.DSN
+	testutils.DSN = dsn
+	defer func() { testutils.DSN = old }()
+	fn()
+}
+
+// TestSource_Open_GTIDPositionsResume: with gtid_mode=ON the positions carry the
+// GTID set, and a position resumes against the same server.
+func TestSource_Open_GTIDPositionsResume(t *testing.T) {
+	dsn := gtidServerDSN(t)
+	onServer(dsn, func() {
+		ctx := testutils.TestContext(t)
+		is := is.New(t)
+		db := testutils.NewDB(t)
+		testutils.CreateTables(is, db, &crashRow{})
+		tableName := testutils.TableName(is, db, &crashRow{})
+		is.NoErr(db.Create(&crashRow{ID: 1, Val: "a"}).Error)
+
+		runCtx, cancel := context.WithCancel(ctx)
+		source := testSourceOpen(runCtx, is, map[string]string{"tables": tableName}, nil)
+		is.NoErr(db.Create(&crashRow{ID: 2, Val: "b"}).Error)
+		recs := drainRecords(ctx, is, source)
+		var snapGTID, cdcGTID bool
+		for _, rec := range recs {
+			p := parseTestPosition(is, rec.Position)
+			if p.SnapshotPosition != nil && p.SnapshotPosition.CDCStart != nil && p.SnapshotPosition.CDCStart.GTIDSet != "" {
+				snapGTID = true
+			}
+			if p.CdcPosition != nil && p.CdcPosition.GTIDSet != "" {
+				cdcGTID = true
+			}
+		}
+		is.True(snapGTID) // the position a snapshot starts CDC from
+		is.True(cdcGTID)
+		pos := recs[len(recs)-1].Position
+		killSource(cancel, source)
+
+		is.NoErr(db.Create(&crashRow{ID: 3, Val: "c"}).Error)
+		runCtx2, cancel2 := context.WithCancel(ctx)
+		src2, err := openOn(runCtx2, is, dsn, map[string]string{"tables": tableName}, pos)
+		is.NoErr(err)
+		t.Cleanup(func() { teardownForCleanup(src2) })
+		got := drainRecords(ctx, is, src2)
+		is.Equal(len(got), 1)
+		is.True(hasRecordFor(got, opencdc.OperationCreate, 3))
+		killSource(cancel2, src2)
+	})
+}
+
+// TestSource_Open_RefusesPositionAheadOfRestoredServer is the regression test for
+// the backup-restore case of the review of #262. A server restored from a backup
+// older than the position keeps its @@server_uuid and its binlog file names.
+// RESET MASTER models it: the UUID stays, the executed GTIDs and the binlog start
+// over, and fewer transactions are executed than the position names. Before the
+// GTID check the source resumed there; now it refuses.
+func TestSource_Open_RefusesPositionAheadOfRestoredServer(t *testing.T) {
+	dsn := gtidServerDSN(t)
+	onServer(dsn, func() {
+		ctx := testutils.TestContext(t)
+		is := is.New(t)
+		db := testutils.NewDB(t)
+		testutils.CreateTables(is, db, &crashRow{})
+		tableName := testutils.TableName(is, db, &crashRow{})
+		for id := int64(1); id <= 6; id++ {
+			is.NoErr(db.Create(&crashRow{ID: id, Val: "a"}).Error)
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		source := testSourceOpen(runCtx, is, map[string]string{"tables": tableName}, nil)
+		is.NoErr(db.Create(&crashRow{ID: 7, Val: "b"}).Error)
+		recs := drainRecords(ctx, is, source)
+		pos := recs[len(recs)-1].Position
+		saved := parseTestPosition(is, pos).CdcPosition
+		is.True(saved != nil && saved.GTIDSet != "")
+		killSource(cancel, source)
+
+		var uuidBefore, uuidAfter string
+		is.NoErr(db.Raw("SELECT @@server_uuid").Scan(&uuidBefore).Error)
+		is.NoErr(db.Exec("RESET MASTER").Error) // the restore: same UUID, older history
+		is.NoErr(db.Raw("SELECT @@server_uuid").Scan(&uuidAfter).Error)
+		is.Equal(uuidBefore, uuidAfter)
+		testutils.CreateTables(is, db, &crashRow{})
+		is.NoErr(db.Create(&crashRow{ID: 1, Val: "restored"}).Error)
+
+		src2, err := openOn(ctx, is, dsn, map[string]string{"tables": tableName}, pos)
+		if err == nil {
+			teardownForCleanup(src2)
+		}
+		var coded *Error
+		is.True(errors.As(err, &coded))
+		is.Equal(coded.Code, CodePositionNotInServerHistory)
+	})
 }

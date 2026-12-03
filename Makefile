@@ -25,7 +25,7 @@ lint:
 
 .PHONY: up-database
 up-database:
-	docker compose -f test/docker-compose.yml up --quiet-pull -d db db2 --wait
+	docker compose -f test/docker-compose.yml up --quiet-pull -d db db2 db3 --wait
 
 .PHONY: up-adminer
 up-adminer:

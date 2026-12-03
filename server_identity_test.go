@@ -114,3 +114,79 @@ func TestCDCEventHandler_OnRotate_ServerChanged(t *testing.T) {
 		is.Equal(coded.Code, CodePositionOtherServer)
 	})
 }
+
+// The review of #262: the reconnect check read @@server_uuid over the SQL pool,
+// whose connection stays open to the old primary after a failover, while the
+// binlog stream reconnected to the new one. The pool said "same" and the check
+// passed. The stream's own header names the server that sent it, and that is
+// compared too: here the pool is stale (it still says A) and the stream is sent
+// by server 2.
+func TestCDCEventHandler_OnRotate_StreamReachesAnotherServer(t *testing.T) {
+	is := is.New(t)
+	staleUUID := func(context.Context) (string, error) { return "A", nil } // the stale pool
+	h := &cdcEventHandler{
+		serverUUID: "A",
+		serverID:   1,
+		logCtx:     context.Background(),
+		uuidOf:     staleUUID,
+	}
+
+	is.NoErr(h.OnRotate(&replication.EventHeader{Timestamp: 0, ServerID: 1}, nil)) // the same server
+
+	err := h.OnRotate(&replication.EventHeader{Timestamp: 0, ServerID: 2}, nil)
+	var coded *Error
+	is.True(errors.As(err, &coded))
+	is.Equal(coded.Code, CodePositionOtherServer)
+
+	// A rotate that is a real log rotation names the same server and is not a connection.
+	is.NoErr(h.OnRotate(&replication.EventHeader{Timestamp: 1700000000, ServerID: 2}, nil))
+
+	// Unknown server_id at Open turns the stream check off, not the UUID check.
+	h.serverID = 0
+	is.NoErr(h.OnRotate(&replication.EventHeader{Timestamp: 0, ServerID: 2}, nil))
+}
+
+func TestVerifyPositionGTID(t *testing.T) {
+	pos := func(set string) *common.CdcPosition {
+		return &common.CdcPosition{
+			ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000001", Pos: 900},
+			GTIDSet:                  set,
+		}
+	}
+	subset := func(ok bool) func(string) (bool, error) {
+		return func(string) (bool, error) { return ok, nil }
+	}
+	boom := errors.New("access denied")
+
+	for name, tc := range map[string]struct {
+		pos      *common.CdcPosition
+		gtidOn   bool
+		subset   func(string) (bool, error)
+		wantCode string
+		wantErr  error
+	}{
+		"no position":                                {pos: nil, gtidOn: true, subset: subset(false)},
+		"position without a GTID set":                {pos: pos(""), gtidOn: true, subset: subset(false)},
+		"position without set, no GTID":              {pos: pos(""), gtidOn: false, subset: subset(false)},
+		"set in the server's history":                {pos: pos("u:1-7"), gtidOn: true, subset: subset(true)},
+		"set not in the server's history (restored)": {pos: pos("u:1-7"), gtidOn: true, subset: subset(false), wantCode: CodePositionNotInServerHistory},
+		"server no longer runs GTIDs":                {pos: pos("u:1-7"), gtidOn: false, subset: subset(true), wantCode: CodePositionNotInServerHistory},
+		"the check itself fails":                     {pos: pos("u:1-7"), gtidOn: true, subset: func(string) (bool, error) { return false, boom }, wantErr: boom},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			err := verifyPositionGTID(tc.pos, tc.gtidOn, tc.subset)
+			switch {
+			case tc.wantCode != "":
+				var coded *Error
+				is.True(errors.As(err, &coded))
+				is.Equal(coded.Code, tc.wantCode)
+				is.True(coded.Fix != "" && coded.ConfigPath != "")
+			case tc.wantErr != nil:
+				is.True(errors.Is(err, tc.wantErr)) // never a pass
+			default:
+				is.NoErr(err)
+			}
+		})
+	}
+}
