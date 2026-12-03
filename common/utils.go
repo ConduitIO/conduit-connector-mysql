@@ -78,6 +78,16 @@ func buildCanalConfig(config CanalConfig) *canal.Config {
 	// Disable dumping
 	cfg.Dump.ExecutionPath = ""
 	cfg.ParseTime = true
+
+	// Invariant 3: a dropped binlog stream ends RunFrom with an error instead of
+	// being reconnected inside go-mysql. The syncer's own reconnect resumes at the
+	// last file and offset on whatever the address reaches now, and canal skips the
+	// rotate event of a reconnect to the same file name, so no connector hook sees
+	// the new connection (found in the review of #262: after a failover, a row of
+	// the new server was delivered under the old server's server_uuid and a row only
+	// the new server had was lost). The source stops; the restart goes through
+	// Open's checks (server UUID, GTID set, position) before it reads again.
+	cfg.DisableRetrySync = true
 	return cfg
 }
 

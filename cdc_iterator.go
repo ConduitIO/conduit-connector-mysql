@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio-labs/conduit-connector-mysql/common"
@@ -43,6 +44,11 @@ import (
 // of docs/design-documents/20260724-snapshot-cdc-position-handoff.md.
 var ErrCDCStartPositionUnavailable = errors.New("cdc start position unavailable")
 
+// ErrCDCStreamLost is returned when the binlog stream was delivering events and
+// dropped. The source does not reconnect by itself; it stops, and the restart goes
+// through Open's identity and position checks.
+var ErrCDCStreamLost = errors.New("cdc binlog stream lost")
+
 type cdcIterator struct {
 	config   cdcIteratorConfig
 	canal    *canal.Canal
@@ -58,6 +64,10 @@ type cdcIterator struct {
 	// and Teardown.
 	canalRunDoneC chan struct{}
 	canalRunErr   error
+
+	// streamed is set once the binlog stream has delivered an event, so an error
+	// from RunFrom after that is a lost stream, not a failure to start.
+	streamed atomic.Bool
 }
 
 type cdcIteratorConfig struct {
@@ -151,6 +161,7 @@ func (c *cdcIterator) start(ctx context.Context) error {
 	)
 	eventHandler.serverUUID = c.config.serverUUID
 	eventHandler.serverID = c.config.serverID
+	eventHandler.onStream = func() { c.streamed.Store(true) }
 	eventHandler.gtid = startPosition.GTIDSet
 	eventHandler.uuidOf = func(ctx context.Context) (string, error) {
 		return common.FreshServerUUID(ctx, c.config.mysqlConfig)
@@ -310,6 +321,14 @@ func (c *cdcIterator) wrapCanalRunErr() error {
 		return pj
 	}
 
+	if c.streamed.Load() {
+		// The stream was up and dropped. go-mysql does not reconnect (see
+		// common.buildCanalConfig); the restart re-verifies the server and the saved
+		// position before reading.
+		return fmt.Errorf("%w: restart the connector; the restart verifies that the server is the one the position was "+
+			"read from (mysql.cdc.position_other_server) before it reads again: %w", ErrCDCStreamLost, err)
+	}
+
 	var name string
 	var pos uint32
 	if c.position != nil {
@@ -378,6 +397,10 @@ type cdcEventHandler struct {
 	// can start after the transaction's GTID event). Stamped on every record.
 	gtid   string
 	uuidOf func(context.Context) (string, error)
+	// onStream tells the iterator the stream delivered an event; uuidChecked is
+	// set once the first event of the stream was verified (see verifyStream).
+	onStream    func()
+	uuidChecked bool
 
 	onRowsChange onRowChangeFn
 
@@ -889,6 +912,9 @@ func (h *cdcEventHandler) passedTarget(at common.ReplicationEventPosition) error
 // still name an event inside a compressed transaction: the BEGIN and commit of
 // such a transaction are inside it and carry no offset.
 func (h *cdcEventHandler) OnGTID(header *replication.EventHeader, gtid mysql.BinlogGTIDEvent) error {
+	if err := h.verifyStream(header); err != nil {
+		return err
+	}
 	// An anonymous GTID event (GNO 0, all-zero SID) is what a server with
 	// gtid_mode=OFF writes before every transaction; it names nothing.
 	if ev, ok := gtid.(*replication.GTIDEvent); ok && ev.GNO != 0 {
@@ -913,6 +939,9 @@ func (h *cdcEventHandler) OnGTID(header *replication.EventHeader, gtid mysql.Bin
 // offset. Inside a compressed transaction canal syncs offset 0, which is no
 // place to restart from, and is skipped.
 func (h *cdcEventHandler) OnPosSynced(header *replication.EventHeader, pos mysql.Position, _ mysql.GTIDSet, _ bool) error {
+	if err := h.verifyStream(header); err != nil {
+		return err
+	}
 	if header == nil {
 		// Not an event of the stream: canal.Close calls this from the
 		// goroutine that tears down. Return before touching any state.
@@ -927,6 +956,30 @@ func (h *cdcEventHandler) OnPosSynced(header *replication.EventHeader, pos mysql
 	}
 	h.replayPoint, h.compressedSeen = at, 0
 	return nil
+}
+
+// verifyStream runs on the first event the stream delivers, before the event is
+// handled. go-mysql does not reconnect (common.buildCanalConfig), so there is one
+// stream per run, and canal skips the rotate event that opens it when it names the
+// file the run started in: OnRotate cannot be the check. The server the DSN
+// reaches is verified here instead, over a connection dialled for the purpose,
+// closing the window between Open's checks and the stream's own connection.
+//
+// Invariant 3: nothing from a stream is delivered before this has passed.
+//
+// guard: stream-first-event-identity tests=TestSource_FailoverThroughProxyDoesNotDeliverFromTheNewServer
+func (h *cdcEventHandler) verifyStream(header *replication.EventHeader) error {
+	if header == nil {
+		return nil // canal.Close calls OnPosSynced with no header
+	}
+	if h.onStream != nil {
+		h.onStream()
+	}
+	if h.uuidChecked || h.uuidOf == nil {
+		return nil
+	}
+	h.uuidChecked = true
+	return checkServerUnchanged(context.WithoutCancel(h.logCtx), h.uuidOf, h.serverUUID)
 }
 
 // OnRotate runs for every binlog stream connection, which starts with a
@@ -953,6 +1006,9 @@ func (h *cdcEventHandler) OnRotate(header *replication.EventHeader, _ *replicati
 }
 
 func (h *cdcEventHandler) OnRow(e *canal.RowsEvent) error {
+	if err := h.verifyStream(e.Header); err != nil {
+		return err
+	}
 	// Count before anything can return: the count names compressed events on
 	// a restart, and must match what a restart from replayPoint counts. Rows
 	// from canal's dump have no header; the dump is disabled.

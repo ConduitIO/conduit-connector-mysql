@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-mysql/common"
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/matryer/is"
 )
@@ -189,4 +190,39 @@ func TestVerifyPositionGTID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The first event of a stream is verified before it is handled, once, without
+// depending on a rotate event (canal drops the one a stream opens with when it
+// names the file the run started in).
+func TestCDCEventHandler_VerifyStream_FirstEvent(t *testing.T) {
+	is := is.New(t)
+	uuid := "B" // the DSN now reaches another server
+	calls := 0
+	streamed := 0
+	h := &cdcEventHandler{
+		serverUUID: "A",
+		logCtx:     context.Background(),
+		onStream:   func() { streamed++ },
+		uuidOf:     func(context.Context) (string, error) { calls++; return uuid, nil },
+	}
+	hdr := &replication.EventHeader{Timestamp: 1700000000, LogPos: 500}
+
+	// Canal.Close calls OnPosSynced with no header: not an event of the stream.
+	is.NoErr(h.OnPosSynced(nil, mysql.Position{}, nil, false))
+	is.Equal(streamed, 0)
+
+	err := h.OnPosSynced(hdr, mysql.Position{Name: "binlog.000001", Pos: 500}, nil, false)
+	var coded *Error
+	is.True(errors.As(err, &coded))
+	is.Equal(coded.Code, CodePositionOtherServer)
+	is.Equal(streamed, 1)
+
+	// Verified once per stream: the same server, later events do not ask again.
+	uuid = "A"
+	h2 := &cdcEventHandler{serverUUID: "A", logCtx: context.Background(), uuidOf: func(context.Context) (string, error) { calls++; return uuid, nil }}
+	calls = 0
+	is.NoErr(h2.OnPosSynced(hdr, mysql.Position{Name: "binlog.000001", Pos: 500}, nil, false))
+	is.NoErr(h2.OnPosSynced(hdr, mysql.Position{Name: "binlog.000001", Pos: 600}, nil, false))
+	is.Equal(calls, 1)
 }

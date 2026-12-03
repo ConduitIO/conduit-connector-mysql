@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-mysql/common"
 	testutils "github.com/conduitio-labs/conduit-connector-mysql/test"
@@ -271,6 +272,16 @@ func newFailoverProxy(t *testing.T, target string) *failoverProxy {
 
 func (p *failoverProxy) addr() string { return p.ln.Addr().String() }
 
+// closeAll drops every open connection through the proxy, as a failover does.
+func (p *failoverProxy) closeAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		c.Close()
+	}
+	p.conns = nil
+}
+
 func (p *failoverProxy) switchTo(target string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -428,4 +439,116 @@ func TestSource_Open_RefusesPositionAheadOfRestoredServer(t *testing.T) {
 		is.True(errors.As(err, &coded))
 		is.Equal(coded.Code, CodePositionNotInServerHistory)
 	})
+}
+
+// TestSource_FailoverThroughProxyDoesNotDeliverFromTheNewServer is the regression
+// test for the second review of #262. Two servers have the same binlog file name
+// and offsets; a source reads A through a proxy; the proxy is switched to B and
+// the connections dropped, as a DNS or VIP failover does. go-mysql used to
+// reconnect by itself to the same file and offset, skip the rotate event that
+// would have run the identity check (canal ignores a fake rotate naming the
+// current file), and deliver B's next row under A's server_uuid at B's offset,
+// losing B's own row 7. The source must stop and deliver nothing from B, and a
+// restart against B must refuse the position.
+func TestSource_FailoverThroughProxyDoesNotDeliverFromTheNewServer(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+
+	cfgA, err := mysqldriver.ParseDSN(testutils.DSN)
+	is.NoErr(err)
+	cfgB, err := mysqldriver.ParseDSN(secondServerDSN())
+	is.NoErr(err)
+
+	dbA := testutils.NewDB(t)
+	var dbB testutils.DB
+	onServer(secondServerDSN(), func() { dbB = testutils.NewDB(t) })
+
+	const table = "fo_failover"
+	for _, db := range []testutils.DB{dbA, dbB} {
+		is.NoErr(db.Exec("DROP TABLE IF EXISTS " + table).Error)
+		is.NoErr(db.Exec("RESET MASTER").Error) // the same binlog file name and offsets on both
+		is.NoErr(db.Exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, v VARCHAR(6))").Error)
+	}
+	t.Cleanup(func() {
+		dbA.Exec("DROP TABLE IF EXISTS " + table)
+		dbB.Exec("DROP TABLE IF EXISTS " + table)
+	})
+
+	proxy := newFailoverProxy(t, cfgA.Addr)
+	viaProxy := cfgA.Clone()
+	viaProxy.Addr = proxy.addr()
+
+	source, err := openOn(ctx, is, viaProxy.FormatDSN(),
+		map[string]string{"tables": "^" + table + "$", "snapshot.enabled": "false"}, nil)
+	is.NoErr(err)
+	t.Cleanup(func() { teardownForCleanup(source) })
+
+	is.NoErr(dbA.Exec("INSERT INTO " + table + " VALUES (1, 'from A')").Error)
+	recs := readOne(ctx, is, source)
+	is.Equal(len(recs), 1)
+	is.NoErr(source.Ack(ctx, recs[0].Position))
+	saved := recs[0].Position
+	savedCDC := parseTestPosition(is, saved).CdcPosition
+	var uuidA, uuidB string
+	is.NoErr(dbA.Raw("SELECT @@server_uuid").Scan(&uuidA).Error)
+	is.NoErr(dbB.Raw("SELECT @@server_uuid").Scan(&uuidB).Error)
+	is.True(uuidA != uuidB)
+	is.Equal(savedCDC.ServerUUID, uuidA)
+
+	// B has a row of its own, the same size as A's, so the offsets stay equal.
+	is.NoErr(dbB.Exec("INSERT INTO " + table + " VALUES (7, 'B-only')").Error)
+	var fileA, fileB string
+	var posA, posB uint64
+	var ignore any
+	row := func(db testutils.DB) (string, uint64) {
+		var f string
+		var p uint64
+		is.NoErr(db.Raw("SHOW MASTER STATUS").Row().Scan(&f, &p, &ignore, &ignore, &ignore))
+		return f, p
+	}
+	fileA, posA = row(dbA)
+	fileB, posB = row(dbB)
+	is.Equal(fileA, fileB) // the precondition of the scenario
+	is.Equal(posA, posB)
+
+	proxy.switchTo(cfgB.Addr) // the failover
+	proxy.closeAll()
+	is.NoErr(dbB.Exec("INSERT INTO " + table + " VALUES (2, 'from B')").Error)
+
+	var delivered []int64
+	var readErr error
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) && readErr == nil {
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		got, err := source.ReadN(readCtx, 1)
+		cancel()
+		for _, r := range got {
+			delivered = append(delivered, keyID(r))
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			readErr = err
+		}
+	}
+	is.Equal(delivered, []int64(nil)) // nothing from B, under A's UUID or any other
+	is.True(readErr != nil)           // the source stopped
+
+	// The restart goes through Open's checks and refuses A's position on B.
+	src2, err := openOn(ctx, is, viaProxy.FormatDSN(), map[string]string{"tables": "^" + table + "$"}, saved)
+	if err == nil {
+		teardownForCleanup(src2)
+	}
+	var coded *Error
+	is.True(errors.As(err, &coded))
+	is.Equal(coded.Code, CodePositionOtherServer)
+}
+
+// keyID is the id of a record of a table with an INT or BIGINT key named id.
+func keyID(r opencdc.Record) int64 {
+	switch v := r.Key.(opencdc.StructuredData)["id"].(type) {
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	}
+	return -1
 }

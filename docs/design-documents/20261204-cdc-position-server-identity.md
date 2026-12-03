@@ -36,18 +36,23 @@ explicit, loudly named opt-in.
   migration: one restart with the setting, after which it can be removed. A server with no `@@server_uuid`
   (MariaDB) cannot be identified, so its positions stay unnamed and the setting stays required.
 - A failure to read the UUID stops `Open`. It is never treated as "same".
-- The binlog stream reconnects by itself, to whatever the DSN's address reaches, and continues from the last file
-  and offset it read. A failover between two connections is the same silent skip with no restart. The event
-  handler checks on every connection (the fake rotate event with no timestamp that starts each stream), and halts
-  with `mysql.cdc.position_other_server` when either check fails:
-  1. The header of that event names the server that sent it (its `@@server_id`), compared with the `@@server_id`
-     read at `Open`. This is read off the stream connection itself, so a pooled SQL connection that still reaches the
-     old primary cannot hide a failover (review of #262: the first version read `@@server_uuid` over the pool, which
-     after a DNS or VIP failover keeps answering for the old server). Servers of one topology have distinct
-     `server_id`s.
-  2. `@@server_uuid`, read over a connection dialled for the purpose (`common.FreshServerUUID`), never over the pool.
-  Residual: the fresh connection is a second TCP connection to the same address, not the stream's own; the stream
-  check (1) is the one made on the stream, and it needs the servers to have distinct `server_id`s.
+- **A dropped binlog stream stops the source; it is never reconnected inside go-mysql.** The syncer's own reconnect
+  resumes at the last file and offset on whatever the address reaches now, and canal skips the rotate event of a
+  reconnect (or of the first connection) that names the file the run is in, so no handler callback sees the new
+  connection. Round 1 of this design checked on the rotate event and was found, end to end through a TCP proxy, not
+  to run: after a failover a row of the new server was delivered under the old server's `server_uuid` and a row only
+  the new server had was lost. `common.buildCanalConfig` now sets `DisableRetrySync`: a dropped stream ends `RunFrom`
+  with an error, the source returns `ErrCDCStreamLost`, and the connector's restart runs every `Open` check again
+  (`server_uuid`, the GTID subset, the position) before it reads. There is no reconnect to hook.
+- The first stream of a run, and the window between `Open`'s checks and the stream's own connection, are covered
+  by verifying the server on the first event the stream delivers, before it is handled, over a connection dialled for
+  the purpose (`common.FreshServerUUID`, never the pool). Residual, stated: that connection is a second TCP
+  connection to the same address, not the stream's own, so a failover between the stream's dial and the check (or
+  DNS round-robin) is not seen. The header of an event cannot close it: events in a replica's binlog keep the
+  `server_id` of the server that wrote them, so comparing `server_id` per event would refuse a replica source. The
+  `server_id` of a rotate event, which names the sending server, is still compared where canal delivers it
+  (`checkStreamServer`); it needs servers with distinct `server_id`s, and two independent servers left on the default
+  `server_id` (the CI service containers) turn it off.
 - **GTID check (backup restore, review of #262).** With `gtid_mode=ON`, positions carry `gtid_set`: the GTID of the
   record's transaction (the last GTID event the handler saw, or the saved position's until one arrives, because a
   resume can start after the transaction's GTID event), and `@@gtid_executed` for the position a snapshot starts CDC
@@ -80,14 +85,15 @@ explicit, loudly named opt-in.
 | --- | --- |
 | Restart against another server, same binlog file name | `mysql.cdc.position_other_server`, nothing read. Test: `TestSource_Open_RefusesPositionFromOtherServer` (two servers). |
 | Restart against another server, file missing there | Same code (the check runs first; before it, error 1236). |
-| Failover while running, canal reconnects | The new connection's first rotate event triggers the check; the source halts with the code. Test: `TestCDCEventHandler_OnRotate_ServerChanged`. |
-| Network blip, same server | The check passes, the stream continues. |
+| Failover while running, the stream drops | The source stops (`ErrCDCStreamLost`) and delivers nothing from the new server; the restart refuses the old server's position with `mysql.cdc.position_other_server`. Test: `TestSource_FailoverThroughProxyDoesNotDeliverFromTheNewServer` (a TCP proxy between a source and two servers with equal binlog file names and offsets; fails on the round-1 design, which delivered B's row under A's UUID and lost B's own). |
+| First event of a stream comes from another server than `Open` saw | `mysql.cdc.position_other_server` before the event is handled. Test: `TestCDCEventHandler_VerifyStream_FirstEvent`. |
+| Network blip, same server | The stream drops, the source stops, and the restart passes every check and resumes. Connector restarts instead of an in-process reconnect are the price of there being nothing to hook. |
 | `@@server_uuid` cannot be read (connection error, privilege) | `Open` fails; on a reconnect the handler halts. |
 | Managed service changes `server_uuid` on maintenance without a data change | Refused. The fix is to clear the position (snapshot again), the same as for any other server. A setting that accepted a changed UUID would stay on and disable the check for good, so there is none. |
 | Position from an earlier version | Refused with the unverified code; resumes with `cdc.allowUnverifiedServer`. Test: `TestSource_Open_ResumesPositionWrittenBeforeServerIdentity`. |
 | Same server restored from an older backup, same UUID, `gtid_mode=ON` | `mysql.cdc.position_not_in_server_history`. Test: `TestSource_Open_RefusesPositionAheadOfRestoredServer` (RESET MASTER keeps the UUID and empties the executed set). |
 | Same, `gtid_mode=OFF` | Not detected yet: ConduitIO/conduit-connector-mysql#266 (event fingerprint at the saved offset). |
-| Restore, then enough new writes that the saved GTID's number is executed again | Not detected by the GTID check: the number is in the set but names a different transaction. Same gap as above, closed by #266. |
+| Restore, then enough new writes that the saved GTID's number is executed again (`gtid_mode=ON`) | Not detected by the GTID check: the number is in the set but names a different transaction. Confirmed on 8.0.39: with `uuid:3` saved, `RESET MASTER` makes `GTID_SUBSET` return 0 and three writes later it returns 1. Covered by #266, widened to `gtid_mode=ON`. To be silent it needs the same UUID, the exact GNO re-executed, and the saved offset on an event boundary of the same file name. **Not failed closed; DeVaris is asked to accept it in writing on the PR.** |
 | Downgrade to the previous release | The position is read as before; the previous release ignores `server_uuid` and drops it on its next write. The check is lost, nothing else changes. |
 
 ## Upgrade and rollback
@@ -110,7 +116,8 @@ Both codes are stable error codes with the config path and a fix. The unverified
   resume). The server itself already refuses an offset that is not an event boundary, a missing file and an offset
   past the end (`ERROR 1236`, checked on 8.0.39 in the review). Under the October rules this is not an accepted
   limitation; only DeVaris can defer it.
-- With GTIDs, the same restore followed by enough writes to execute the saved GTID number again.
+- With GTIDs, the same restore followed by enough writes to execute the saved GTID number again: #266 (widened to cover
+  `gtid_mode=ON`). Needs DeVaris's written acceptance; the check is not failed closed here.
 - MariaDB has no `@@server_uuid`; its positions stay unnamed and need `cdc.allowUnverifiedServer`, so the check is
   off there. The stream check (`server_id`) still applies. Binding MariaDB to `@@server_id` + `@@gtid_domain_id` is
   not done; MariaDB is not a verified platform for CDC here (README).
