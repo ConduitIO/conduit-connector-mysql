@@ -423,14 +423,21 @@ pipelines:
           # Type: string
           # Required: yes
           tables: ""
-          # Resume from a saved CDC position that does not say which server it
-          # was read from: one written by a version before positions named their
-          # server, or by a server with no @@server_uuid (MariaDB). The source
-          # cannot tell whether such a position belongs to the server the DSN
-          # reaches, and refuses it with mysql.cdc.position_server_unverified
-          # unless this is set. Set it once, only when the DSN reaches the
-          # server the position was read from; positions written afterwards name
-          # the server. A position that names another server is always refused.
+          # Resume from a saved CDC position that cannot be checked: one that
+          # does not say which server it was read from (written by a version
+          # before positions named their server, or by a server with no
+          # @@server_uuid, MariaDB), or that does not name the binlog event it
+          # points at (written before positions carried an event anchor, or an
+          # event inside a compressed transaction on a server without GTIDs,
+          # which has no offset to name). The source cannot tell whether such a
+          # position belongs to the server the DSN reaches, or whether that
+          # server was restored from an older backup, and refuses it with
+          # mysql.cdc.position_server_unverified or
+          # mysql.cdc.position_unanchored unless this is set. Set it once, only
+          # when the DSN reaches the server the position was read from and it
+          # was not restored; positions written afterwards name the server and
+          # the event. A position that names another server, or an event the
+          # server does not hold at that offset, is always refused.
           # Type: bool
           # Required: no
           cdc.allowUnverifiedServer: "false"

@@ -242,6 +242,38 @@ type CdcPosition struct {
 	// its @@server_uuid and its binlog file names, so neither tells it apart.
 	// Additive; see ServerUUID.
 	GTIDSet string `json:"gtid_set,omitempty"`
+
+	// Anchor names the binlog event the position points at, so a restart can read
+	// that event at the saved file and offset and refuse when it is not the same
+	// event. A binlog file name, an offset and a server_uuid say nothing about the
+	// content of the file: a server restored from a backup older than the position
+	// keeps all three. nil in positions written before this field existed, and in a
+	// snapshot's start position (which points at the end of the log, not at an
+	// event). Additive; see ServerUUID.
+	Anchor *EventAnchor `json:"anchor,omitempty"`
+}
+
+// EventAnchor identifies the rows event a CDC position ends at, and, with
+// gtid_mode=ON, the GTID event of its transaction.
+type EventAnchor struct {
+	// Start is the offset the rows event starts at; the position's Pos is where
+	// it ends. 0 for an event inside a compressed transaction, which has no
+	// offset.
+	Start uint32 `json:"start,omitempty"`
+	// Timestamp, EventType and ServerID are from the event's header. The timestamp
+	// is what tells two histories apart that have events of the same size at the
+	// same offsets: a restored server writes the same offsets later in time.
+	Timestamp uint32 `json:"ts,omitempty"`
+	EventType uint8  `json:"type,omitempty"`
+	ServerID  uint32 `json:"server_id,omitempty"`
+	// GTIDStart is the offset the transaction's GTID event starts at (gtid_mode=ON,
+	// same file); the position's GTIDSet names the GTID it must hold.
+	GTIDStart uint32 `json:"gtid_start,omitempty"`
+}
+
+// Anchored reports whether the anchor can be checked: it names an event offset.
+func (a *EventAnchor) Anchored() bool {
+	return a != nil && (a.Start != 0 || a.GTIDStart != 0)
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by
