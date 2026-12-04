@@ -169,6 +169,42 @@ func (c *cdcIterator) obtainStartPosition() error {
 	return nil
 }
 
+// obtainSnapshotStartPosition captures the position CDC starts from after a fresh
+// snapshot (P0), anchored to the binlog file it is in.
+//
+// A position at the end of the log names no event, so it could not be checked
+// against what the server holds, and a same-UUID restore between P0 and a restart
+// of the snapshot would resume CDC in another history (#266). The server is told to
+// start a new binlog file first (FLUSH NO_WRITE_TO_BINLOG BINARY LOGS: it does not
+// replicate, and needs the RELOAD privilege the table lock already needs), so the
+// file P0 is in was created now, after any backup a restore could come from; its
+// format description event, which carries the creation time and the server_id, is
+// the anchor. A restored server that reaches the same file name creates it later.
+//
+// Invariant 3: P0 must be checkable on a restart in the middle of the snapshot.
+//
+// guard: snapshot-start-anchor tests=TestSource_Open_RefusesMidSnapshotPositionAfterRestore
+func (c *cdcIterator) obtainSnapshotStartPosition(ctx context.Context, fetch fetchEventFunc) error {
+	if _, err := c.config.db.ExecContext(ctx, "FLUSH NO_WRITE_TO_BINLOG BINARY LOGS"); err != nil {
+		return fmt.Errorf("failed to start a new binlog file for the snapshot's start position: %w", err)
+	}
+	if err := c.obtainStartPosition(); err != nil {
+		return err
+	}
+	ev, err := fetch(ctx, c.position.Name, binlogFileStart)
+	if err != nil {
+		return fmt.Errorf("failed to read the first event of binlog file %s to anchor the snapshot's start position: %w", c.position.Name, err)
+	}
+	c.position.Anchor = &common.EventAnchor{
+		File:      true,
+		Start:     binlogFileStart,
+		Timestamp: ev.Header.Timestamp,
+		EventType: uint8(ev.Header.EventType),
+		ServerID:  ev.Header.ServerID,
+	}
+	return nil
+}
+
 // start begins binlog replication immediately from the iterator's start
 // position (set by obtainStartPosition, or seeded from a persisted position).
 func (c *cdcIterator) start(ctx context.Context) error {
@@ -194,6 +230,10 @@ func (c *cdcIterator) start(ctx context.Context) error {
 	eventHandler.serverID = c.config.serverID
 	eventHandler.onStream = func() { c.streamed.Store(true) }
 	eventHandler.gtid = startPosition.GTIDSet
+	if startPosition.Anchor != nil {
+		eventHandler.gtidStart = startPosition.Anchor.GTIDStart
+		eventHandler.gtidCommitUs = startPosition.Anchor.GTIDCommitUs
+	}
 	eventHandler.uuidOf = func(ctx context.Context) (string, error) {
 		return common.FreshServerUUID(ctx, c.config.mysqlConfig)
 	}
@@ -432,8 +472,12 @@ type cdcEventHandler struct {
 	// gtid is the GTID of the transaction the events being handled belong to: the
 	// last GTID event seen, or the saved position's until one arrives (a resume
 	// can start after the transaction's GTID event). Stamped on every record.
-	gtid   string
-	uuidOf func(context.Context) (string, error)
+	gtid string
+	// gtidStart is the offset that transaction's GTID event starts at (0 without GTIDs).
+	gtidStart uint32
+	// gtidCommitUs is that GTID event's immediate commit timestamp (microseconds).
+	gtidCommitUs uint64
+	uuidOf       func(context.Context) (string, error)
 	// onStream tells the iterator the stream delivered an event; uuidChecked is
 	// set once the first event of the stream was verified (see verifyStream).
 	onStream    func()
@@ -645,6 +689,7 @@ func (h *cdcEventHandler) buildRecords(
 			TableCoverage: h.coverage,
 			ServerUUID:    h.serverUUID,
 			GTIDSet:       h.gtid,
+			Anchor:        h.anchorOf(e),
 		}.ToSDKPosition()
 
 		// Every record owns its metadata. The SDK middleware writes schema
@@ -953,10 +998,19 @@ func (h *cdcEventHandler) OnGTID(header *replication.EventHeader, gtid mysql.Bin
 		return err
 	}
 	// An anonymous GTID event (GNO 0, all-zero SID) is what a server with
-	// gtid_mode=OFF writes before every transaction; it names nothing.
-	if ev, ok := gtid.(*replication.GTIDEvent); ok && ev.GNO != 0 {
-		if next, err := ev.GTIDNext(); err == nil {
-			h.gtid = strings.Join(strings.Fields(next.String()), "")
+	// gtid_mode=OFF writes before every transaction; it names no GTID, but it has
+	// an offset and a commit timestamp, which anchor the transaction like a GTID
+	// event does.
+	if ev, ok := gtid.(*replication.GTIDEvent); ok {
+		h.gtid = ""
+		if ev.GNO != 0 {
+			if next, err := ev.GTIDNext(); err == nil {
+				h.gtid = strings.Join(strings.Fields(next.String()), "")
+			}
+		}
+		if header != nil && header.LogPos >= header.EventSize {
+			h.gtidStart = header.LogPos - header.EventSize
+			h.gtidCommitUs = ev.ImmediateCommitTimestamp
 		}
 	}
 	if _, ok := gtid.(*replication.GTIDEvent); !ok || header == nil || header.LogPos == 0 {
@@ -1017,6 +1071,23 @@ func (h *cdcEventHandler) verifyStream(header *replication.EventHeader) error {
 	}
 	h.uuidChecked = true
 	return checkServerUnchanged(context.WithoutCancel(h.logCtx), h.uuidOf, h.serverUUID)
+}
+
+// anchorOf names the event a record's position ends at. An event inside a
+// compressed transaction has no offset (LogPos 0): it is anchored by its
+// transaction's GTID event alone, when there is one.
+func (h *cdcEventHandler) anchorOf(e rowEvent) *common.EventAnchor {
+	a := &common.EventAnchor{GTIDStart: h.gtidStart, GTIDCommitUs: h.gtidCommitUs}
+	if hd := e.Header; hd != nil && hd.LogPos != 0 && hd.LogPos >= hd.EventSize {
+		a.Start = hd.LogPos - hd.EventSize
+		a.Timestamp = hd.Timestamp
+		a.EventType = uint8(hd.EventType)
+		a.ServerID = hd.ServerID
+	}
+	if !a.Anchored() {
+		return nil
+	}
+	return a
 }
 
 // OnRotate runs for every binlog stream connection, which starts with a

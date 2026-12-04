@@ -71,6 +71,28 @@ const (
 	// position, so the binlog file and offset name a different history.
 	CodePositionNotInServerHistory = "mysql.cdc.position_not_in_server_history"
 
+	// CodeServerVersionUnsupported: the server is a MySQL older than 8.0.1 (5.7 is
+	// end of life and does not write the commit timestamp the position check uses),
+	// or its version cannot be read. The source does not run against it, and there is
+	// no opt-in.
+	CodeServerVersionUnsupported = "mysql.server.version_unsupported"
+
+	// CodeServerIdentityUnavailable: the server has no @@server_uuid (MariaDB), so
+	// a position cannot be bound to it. Refused at every Open unless
+	// cdc.allowUnverifiedServer is set.
+	CodeServerIdentityUnavailable = "mysql.server.identity_unavailable"
+
+	// CodePositionEventMismatch: the event at the saved file and offset is not the
+	// event the position was written for (a server restored from an older backup
+	// under the same UUID, or a replaced binlog). The source stops instead of
+	// resuming in another history and skipping events.
+	CodePositionEventMismatch = "mysql.cdc.position_event_mismatch"
+
+	// CodePositionUnanchored: the saved CDC position does not name the event it
+	// points at, so it cannot be checked against the binlog. Refused unless
+	// cdc.allowUnverifiedServer is set.
+	CodePositionUnanchored = "mysql.cdc.position_unanchored"
+
 	// CodePositionServerUnverified: the saved CDC position does not say which
 	// server it was read from (written by a version before server identity, or
 	// the server has no @@server_uuid), so the source cannot tell whether
@@ -203,6 +225,18 @@ var ErrPositionOtherServer = errors.New("cdc position was read from another serv
 
 // ErrPositionNotInServerHistory is the sentinel for CodePositionNotInServerHistory.
 var ErrPositionNotInServerHistory = errors.New("cdc position is not in the server's executed history")
+
+// ErrServerVersionUnsupported is the sentinel for CodeServerVersionUnsupported.
+var ErrServerVersionUnsupported = errors.New("server version not supported")
+
+// ErrServerIdentityUnavailable is the sentinel for CodeServerIdentityUnavailable.
+var ErrServerIdentityUnavailable = errors.New("server has no identity to bind positions to")
+
+// ErrPositionEventMismatch is the sentinel for CodePositionEventMismatch.
+var ErrPositionEventMismatch = errors.New("cdc position does not point at its event")
+
+// ErrPositionUnanchored is the sentinel for CodePositionUnanchored.
+var ErrPositionUnanchored = errors.New("cdc position does not name its event")
 
 // ErrPositionServerUnverified is the sentinel for CodePositionServerUnverified.
 var ErrPositionServerUnverified = errors.New("cdc position does not identify its server")

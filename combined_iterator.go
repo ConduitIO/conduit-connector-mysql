@@ -149,7 +149,7 @@ func newCombinedIterator(
 		// unlocking and starting any worker. This runs regardless of whether any
 		// table actually has rows to snapshot - a snapshot over all-empty tables
 		// still needs P0 threaded through for CDC to start from afterward.
-		if err := cdcIterator.obtainStartPosition(); err != nil {
+		if err := cdcIterator.obtainSnapshotStartPosition(ctx, newEventFetcher(config.mysqlConfig)); err != nil {
 			return nil, fmt.Errorf("failed to fetch start cdc position: %w", err)
 		}
 		p0 = cdcIterator.position

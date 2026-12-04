@@ -256,6 +256,51 @@ type CdcPosition struct {
 	// its @@server_uuid and its binlog file names, so neither tells it apart.
 	// Additive; see ServerUUID.
 	GTIDSet string `json:"gtid_set,omitempty"`
+
+	// Anchor names the binlog event the position points at, so a restart can read
+	// that event at the saved file and offset and refuse when it is not the same
+	// event. A binlog file name, an offset and a server_uuid say nothing about the
+	// content of the file: a server restored from a backup older than the position
+	// keeps all three. nil in positions written before this field existed, and in a
+	// snapshot's start position (which points at the end of the log, not at an
+	// event). Additive; see ServerUUID.
+	Anchor *EventAnchor `json:"anchor,omitempty"`
+}
+
+// EventAnchor identifies the rows event a CDC position ends at, and, with
+// gtid_mode=ON, the GTID event of its transaction.
+type EventAnchor struct {
+	// Start is the offset the rows event starts at; the position's Pos is where
+	// it ends. 0 for an event inside a compressed transaction, which has no
+	// offset.
+	Start uint32 `json:"start,omitempty"`
+	// Timestamp, EventType and ServerID are from the event's header. The timestamp
+	// is what tells two histories apart that have events of the same size at the
+	// same offsets: a restored server writes the same offsets later in time.
+	Timestamp uint32 `json:"ts,omitempty"`
+	EventType uint8  `json:"type,omitempty"`
+	ServerID  uint32 `json:"server_id,omitempty"`
+	// GTIDStart is the offset the transaction's GTID event starts at (gtid_mode=ON,
+	// same file); the position's GTIDSet names the GTID it must hold.
+	GTIDStart uint32 `json:"gtid_start,omitempty"`
+	// GTIDCommitUs is the immediate commit timestamp of that GTID event, in
+	// microseconds. MySQL writes a GTID event before every transaction, an
+	// anonymous one when gtid_mode=OFF, and it carries this timestamp either way,
+	// so it tells two histories apart down to the microsecond and anchors an event
+	// inside a compressed transaction, which has no offset of its own. 0 when the
+	// server does not write it.
+	GTIDCommitUs uint64 `json:"gtid_commit_us,omitempty"`
+	// File marks the anchor of a snapshot's start position: the position points at
+	// the beginning of a binlog file the snapshot created (FLUSH BINARY LOGS), and
+	// the anchor is that file's format description event (Start 4, its timestamp
+	// and server_id), the file's identity. The position's Pos is not the end of
+	// that event.
+	File bool `json:"file,omitempty"`
+}
+
+// Anchored reports whether the anchor can be checked: it names an event offset.
+func (a *EventAnchor) Anchored() bool {
+	return a != nil && (a.File || a.Start != 0 || a.GTIDStart != 0)
 }
 
 // CompressedEventRef names a rows event inside a compressed transaction by
