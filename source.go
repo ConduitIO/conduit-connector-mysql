@@ -61,7 +61,7 @@ type SourceConfig struct {
 	// Removed. The unsafe snapshot no longer exists: true fails validation with a migration message, false is accepted and ignored. Tables without a primary key need tableConfig.<table>.sortingColumn.
 	UnsafeSnapshot bool `json:"snapshot.unsafe"`
 
-	// Resume from a saved CDC position that does not say which server it was read from: one written by a version before positions named their server, or by a server with no @@server_uuid (MariaDB). The source cannot tell whether such a position belongs to the server the DSN reaches, and refuses it with mysql.cdc.position_server_unverified unless this is set. Set it once, only when the DSN reaches the server the position was read from; positions written afterwards name the server. A position that names another server is always refused.
+	// Lets the source run without the checks that bind a position to its server, and resume a position that cannot be checked. WARNING: with this set, a server restored from a backup older than the saved position, or replaced under the same name, can make the source skip events silently, with no error; set it only for what it is for, once. It covers: a saved CDC position that does not say which server it was read from (written by a version before positions named their server) or that does not name the binlog event or file it points at (written before positions carried an anchor, a snapshot's start position included): set it once when the DSN reaches the server the position was read from and it was not restored, and positions written afterwards name the server and the event. And a server with no @@server_uuid (MariaDB), which the source refuses at every start (mysql.server.identity_unavailable) unless this is set, and where it stays set: no native check exists for MariaDB yet (ConduitIO/conduit-connector-mysql#269). A position that names another server, or an event the server does not hold at that offset, is always refused. MySQL servers older than 8.0.1 are refused (mysql.server.version_unsupported) and this does not change that.
 	AllowUnverifiedServer bool `json:"cdc.allowUnverifiedServer"`
 
 	// Controls whether the snapshot is done.
@@ -188,6 +188,14 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		return fmt.Errorf("failed to connect to mysql: %w", err)
 	}
 
+	version, err := readServerVersion(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if err := checkServerVersion(version); err != nil {
+		return err
+	}
+
 	// getAndFilterTables replaces Tables with the resolved names; keep the
 	// configured rules to tell explicit lists from patterns.
 	s.config.rawTables = slices.Clone(s.config.Tables)
@@ -255,6 +263,14 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 	if uuidErr != nil && !errors.Is(uuidErr, common.ErrNoServerUUID) {
 		return fmt.Errorf("failed to read server uuid: %w", uuidErr)
 	}
+	if err := requireServerIdentity(uuidErr, s.config.AllowUnverifiedServer); err != nil {
+		return err
+	}
+	if uuidErr != nil && s.config.AllowUnverifiedServer {
+		sdk.Logger(ctx).Warn().Str("code", CodeServerIdentityUnavailable).
+			Msg("the server has no @@server_uuid and cdc.allowUnverifiedServer is set: if the server is restored from a backup " +
+				"older than the saved position, or replaced under the same name, events can be skipped silently")
+	}
 	unnamed := plan.cdcPosition != nil && plan.cdcPosition.ServerUUID == ""
 	plan.cdcPosition, err = verifyPositionServer(plan.cdcPosition, serverUUID, uuidErr, s.config.AllowUnverifiedServer)
 	if err != nil {
@@ -280,6 +296,16 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 	if err := verifyPositionGTID(plan.cdcPosition, gtidOn, func(set string) (bool, error) {
 		return common.GTIDSubset(ctx, s.db, set)
 	}); err != nil {
+		return err
+	}
+
+	// Every position a restart resumes CDC from must be checkable: a CDC position
+	// names its event, a snapshot's start position names the binlog file it was
+	// taken in.
+	if err := requireAnchor(plan.cdcPosition, s.config.AllowUnverifiedServer); err != nil {
+		return err
+	}
+	if err := verifyPositionAnchor(ctx, newEventFetcher(s.config.MysqlCfg()), plan.cdcPosition); err != nil {
 		return err
 	}
 

@@ -22,6 +22,8 @@ import (
 
 	testutils "github.com/conduitio-labs/conduit-connector-mysql/test"
 	"github.com/conduitio/conduit-commons/dialer"
+	"github.com/go-mysql-org/go-mysql/replication"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/matryer/is"
 )
 
@@ -80,5 +82,93 @@ func TestHostDialer_AllConnectionsIntegration(t *testing.T) {
 
 	after := serverConnections()
 	is.True(dials.Load() >= 3) // pool, canal metadata, binlog syncer
+	is.Equal(after-before, int(dials.Load()))
+}
+
+// hostConnections counts the connections other hosts than "localhost" made to the
+// server: the source and the probe connect over TCP, the service container's health
+// check over the socket (see TestHostDialer_AllConnectionsIntegration).
+func hostConnections(ctx context.Context, is *is.I, db testutils.DB) int {
+	is.Helper()
+	var n int
+	is.NoErr(db.SqlxDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(TOTAL_CONNECTIONS), 0) FROM performance_schema.hosts
+		WHERE HOST IS NOT NULL AND HOST <> 'localhost'`).Scan(&n))
+	return n
+}
+
+// The one-event connection that verifies a position's anchor (#266) goes through
+// the host dialer like every other connection of the connector: the dials the
+// fetcher makes are exactly the connections the server saw, and a fetch without a
+// dialer on its context is seen by the server and not by the dialer, so the count
+// can tell a bypass.
+func TestHostDialer_EventFetcherUsesDialer(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+	db := testutils.NewDB(t)
+
+	cfg, err := mysqldriver.ParseDSN(testutils.DSN)
+	is.NoErr(err)
+	var file string
+	var ignore any
+	var offset uint64
+	is.NoErr(db.Raw("SHOW MASTER STATUS").Row().Scan(&file, &offset, &ignore, &ignore, &ignore))
+
+	var dials atomic.Int32
+	var nd net.Dialer
+	dctx := dialer.WithDialContext(ctx, func(c context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		return nd.DialContext(c, network, address)
+	})
+
+	hostConnections(ctx, is, db) // warm the probe's own pool
+	before := hostConnections(ctx, is, db)
+	ev, err := newEventFetcher(cfg)(dctx, file, binlogFileStart)
+	is.NoErr(err)
+	is.Equal(ev.Header.EventType, replication.FORMAT_DESCRIPTION_EVENT)
+	after := hostConnections(ctx, is, db)
+	is.True(dials.Load() >= 1)
+	is.Equal(after-before, int(dials.Load())) // every connection the fetch made was dialled through the host dialer
+
+	// A context without a dialer connects directly: the dialer does not see it and
+	// the server does, which is what the count above would show for a bypass.
+	dialsBefore := dials.Load()
+	before = hostConnections(ctx, is, db)
+	_, err = newEventFetcher(cfg)(ctx, file, binlogFileStart)
+	is.NoErr(err)
+	is.Equal(dials.Load(), dialsBefore)
+	is.True(hostConnections(ctx, is, db) > before)
+}
+
+// Opening from an anchored position runs the whole verification (the server UUID,
+// the GTID subset, the one-event dump): every connection of that Open goes through
+// the host dialer.
+func TestHostDialer_OpenWithAnchoredPosition(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+	db := testutils.NewDB(t)
+	testutils.CreateTables(is, db, &crashRow{})
+	table := testutils.TableName(is, db, &crashRow{})
+
+	runCtx, cancel := context.WithCancel(ctx)
+	source := testSourceOpen(runCtx, is, map[string]string{"tables": table, "snapshot.enabled": "false"}, nil)
+	is.NoErr(db.Create(&crashRow{ID: 1, Val: "a"}).Error)
+	recs := drainRecords(ctx, is, source)
+	pos := recs[len(recs)-1].Position
+	is.True(parseTestPosition(is, pos).CdcPosition.Anchor.Anchored())
+	killSource(cancel, source)
+
+	var dials atomic.Int32
+	var nd net.Dialer
+	dctx := dialer.WithDialContext(ctx, func(c context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		return nd.DialContext(c, network, address)
+	})
+	hostConnections(ctx, is, db)
+	before := hostConnections(ctx, is, db)
+	src2, err := openSource(dctx, is, map[string]string{"tables": table, "snapshot.enabled": "false"}, pos)
+	is.NoErr(err)
+	is.NoErr(src2.Teardown(ctx))
+	after := hostConnections(ctx, is, db)
+	is.True(dials.Load() >= 4) // pool, canal metadata, the one-event dump, binlog syncer
 	is.Equal(after-before, int(dials.Load()))
 }
