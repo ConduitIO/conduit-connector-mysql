@@ -152,3 +152,46 @@ func FuzzParseSDKPositionStamp(f *testing.F) {
 		}
 	})
 }
+
+// A strict position carries the type stamp, the server it was read from, the GTID
+// set and the event anchor in one v4 envelope, in the CDC position and in a
+// snapshot's start position, and they all come back.
+func TestPosition_StampAndAnchorCoexist(t *testing.T) {
+	is := is.New(t)
+	stamp := &TypesStamp{Mode: TypesModeStrict, Decimal: TypesDecimalString, BigintUnsigned: TypesBigintString}
+	anchor := &EventAnchor{Start: 500, Timestamp: 1700000000, EventType: 30, ServerID: 1, GTIDStart: 400, GTIDCommitUs: 1700000000123456}
+	cdc := CdcPosition{
+		ReplicationEventPosition: ReplicationEventPosition{Name: "binlog.000007", Pos: 600},
+		ServerUUID:               "11111111-2222-3333-4444-555555555555",
+		GTIDSet:                  "11111111-2222-3333-4444-555555555555:42",
+		Anchor:                   anchor,
+	}
+
+	raw := cdc.ToSDKPositionStamped(stamp)
+	p, err := ParseSDKPosition(raw)
+	is.NoErr(err)
+	is.Equal(p.Version, StrictPositionVersion)
+	is.Equal(*p.Types, *stamp)
+	is.Equal(p.CdcPosition.ServerUUID, cdc.ServerUUID)
+	is.Equal(p.CdcPosition.GTIDSet, cdc.GTIDSet)
+	is.Equal(*p.CdcPosition.Anchor, *anchor)
+
+	start := cdc
+	start.Anchor = &EventAnchor{File: true, Start: 4, Timestamp: 1700000000, EventType: 15, ServerID: 1}
+	snap, err := SnapshotPosition{Snapshots: SnapshotPositions{}, CDCStart: &start}.ToSDKPositionStamped(stamp)
+	is.NoErr(err)
+	p, err = ParseSDKPosition(snap)
+	is.NoErr(err)
+	is.Equal(p.Version, StrictPositionVersion)
+	is.Equal(*p.Types, *stamp)
+	is.Equal(*p.SnapshotPosition.CDCStart.Anchor, *start.Anchor)
+	is.Equal(p.SnapshotPosition.CDCStart.ServerUUID, cdc.ServerUUID)
+
+	// Legacy mode: the same fields in the envelope the previous release writes.
+	legacy := cdc.ToSDKPosition()
+	p, err = ParseSDKPosition(legacy)
+	is.NoErr(err)
+	is.Equal(p.Version, CDCPositionVersion)
+	is.True(p.Types == nil)
+	is.Equal(*p.CdcPosition.Anchor, *anchor)
+}
