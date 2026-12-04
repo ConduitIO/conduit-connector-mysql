@@ -78,6 +78,11 @@ func buildCanalConfig(config CanalConfig) *canal.Config {
 	// Disable dumping
 	cfg.Dump.ExecutionPath = ""
 	cfg.ParseTime = true
+	// UseDecimal stays off. Without it go-mysql delivers a DECIMAL column as its
+	// exact text, with the column's scale, which is what strict mode carries. With
+	// it the JSON decoder turns a JSON DECIMAL into a decimal.Decimal too, and the
+	// JSON column's text changes in CDC ("1.50" becomes "1.5"), in legacy mode
+	// included: a silent change of data (review of #265).
 
 	// Invariant 3: a dropped binlog stream ends RunFrom with an error instead of
 	// being reconnected inside go-mysql. The syncer's own reconnect resumes at the

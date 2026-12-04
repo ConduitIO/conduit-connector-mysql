@@ -58,6 +58,9 @@ type harness struct {
 	run   int
 	// batch is the children's SDK batch size; "" for the default.
 	batch string
+	// typesMode and typesAccept are types.mode and types.acceptChangeFrom for
+	// this build's children; "" leaves them unset.
+	typesMode, typesAccept string
 	// refuseUnverified starts this build's children without
 	// cdc.allowUnverifiedServer.
 	refuseUnverified bool
@@ -101,10 +104,20 @@ func (h *harness) startBinary(bin, park string) *childProc {
 		envDSN + "=" + testDSN(),
 		envBatch + "=" + h.batch,
 	}
-	if bin == "" && !h.refuseUnverified {
-		// The upgrade sequences resume positions a release wrote, which do not
-		// name their server. Only this build's children get the setting.
-		cmd.Env = append(cmd.Env, envAllowUnverified+"=1")
+	if bin == "" {
+		// MYSQL_CHAOS_DEFAULT_TYPES_MODE runs the whole suite in a mode; a test that
+		// sets typesMode itself overrides it.
+		if mode := cmpOrStr(h.typesMode, os.Getenv("MYSQL_CHAOS_DEFAULT_TYPES_MODE")); mode != "" {
+			cmd.Env = append(cmd.Env, envTypesMode+"="+mode)
+		}
+		if h.typesAccept != "" {
+			cmd.Env = append(cmd.Env, envTypesAccept+"="+h.typesAccept)
+		}
+		if !h.refuseUnverified {
+			// The upgrade sequences resume positions a release wrote, which do not
+			// name their server. Only this build's children get the setting.
+			cmd.Env = append(cmd.Env, envAllowUnverified+"=1")
+		}
 	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -547,4 +560,11 @@ func cdcOrderKey(p *common.CdcPosition) cdcKey {
 		k.offset, k.ordinal = p.ReplayFrom.Pos, p.Compressed.Ordinal
 	}
 	return k
+}
+
+func cmpOrStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

@@ -75,8 +75,8 @@ specification:
     | MEDIUMINT  | int       |
     | INT        | int       |
     | BIGINT     | long      |
-    | DECIMAL    | double    |
-    | NUMERIC    | double    |
+    | DECIMAL    | string in strict mode (`types.decimal=string`, the default), double in legacy mode or with `types.decimal=double` |
+    | NUMERIC    | string in strict mode (`types.decimal=string`, the default), double in legacy mode or with `types.decimal=double` |
     | FLOAT      | double    |
     | DOUBLE     | double    |
     | BIT        | bytes     |
@@ -100,6 +100,18 @@ specification:
     | ENUM       | string    |
     | SET        | string    |
     | JSON       | string    |
+
+    BIGINT UNSIGNED is `long`, or `string` with `types.bigintUnsigned=string`.
+
+    #### Types mode
+
+    `types.mode` is `strict` or `legacy`. The mode and the other `types.*` settings are stamped in every position written in strict mode (envelope version 4); a position without the stamp is a legacy position.
+
+    - **strict**: a nullable column is the union `["null", T]` with default `null` and a SQL `NULL` is delivered as `null`; a `NOT NULL` column keeps the bare type. Nullability is read from `information_schema` for the snapshot and for CDC alike; a column it has no row for stops `Open` with `mysql.schema.nullability_unavailable`. `DECIMAL` and `NUMERIC` are the exact decimal text (`12345678901234567890.1234567891`, trailing zeros kept), with the Avro field property `mysql.type` (`decimal(p,s)`) where the registry keeps it. If a `DECIMAL` reaches the source as a floating-point number (a compressed transaction does, until ConduitIO/go-mysql#1 is released), the source stops with `mysql.types.lossy_decimal` instead of emitting a rounded value. `Open` refuses a server whose `binlog_row_image` is not `FULL`, `binlog_format` is not `ROW`, or `binlog_row_value_options` is set (`mysql.config.binlog_row_image`, `mysql.config.binlog_format`, `mysql.config.binlog_row_value_options`), and a NULL arriving for a `NOT NULL` column halts with `mysql.types.null_in_not_null`. The registered schema text keeps field defaults and properties.
+    - **legacy**: today's shapes, kept so existing consumers keep working: bare fields, `NULL` delivered as the zero value (`0`, `""`), `DECIMAL` as a double. It exists for migration only, warns once per affected column at every start, and is removed two releases after `types.mode` was introduced. Existing pipelines (any resume from an unstamped position) stay in legacy until the operator opts in. A pipeline with no position and no `types.mode` runs as legacy with a warning in this release and is refused in the next: set `types.mode=strict`. The binlog setting checks above are warnings in legacy mode in this release and refusals in the next.
+    - `BIGINT UNSIGNED` above 2^63-1 stops the source with `mysql.types.unsigned_overflow` in both modes and both paths (the error names the remedy for where the pipeline is); `types.bigintUnsigned=string` carries every value.
+
+    **Switching an existing pipeline to strict.** Stop it, make destinations and consumers ready for the new schema version (`["null", T]` unions, decimals as strings), then set `types.mode=strict` and `types.acceptChangeFrom=legacy` and start. Leave the token until the log line `types stamp changed from legacy to strict/string/long` is followed by one reporting an acked record under the new stamp. A switch is refused while the position is in its snapshot phase (`mysql.types.switch_in_snapshot`): let the snapshot finish and one change event be acked, or create a new connector instance. The same procedure, with the stamp's name in `types.acceptChangeFrom` (`strict/string/long`), changes `types.decimal` or `types.bigintUnsigned`. Without the token the source stops with `mysql.types.stamp_mismatch`, which names the setting to add. An external Confluent-compatible registry under BACKWARD compatibility rejects a `double` to `string` change; the source stops. A processor that re-encodes a record infers a new schema from the values; set `sdk.schema.encode.payload.enabled=false` on it to keep the source's. Downgrading to a build before envelope version 4 is refused for a strict pipeline (`position version unsupported`).
 
     ### Record structure
 
@@ -270,11 +282,8 @@ specification:
       running may produce records that do not match the schema registered earlier, or an error.
       Stop the pipeline, change the schema, and verify the result before resuming.
     - **Tables must be orderable for the snapshot.** See "Tables without a primary key".
-    - **Type mapping has known gaps.** `DECIMAL` and `NUMERIC` map to Avro `double` and can lose
-      precision beyond what a 64-bit float holds. SQL `NULL` is delivered as the column type's
-      zero value (`0`, `""`), so it cannot be told apart from a real zero. Date and time types are
-      delivered as strings. A full type-mapping design is pending; do not rely on exact fidelity
-      for these types yet.
+    - **Type mapping has known gaps.** Date and time types are delivered as strings. A full
+      type-mapping design is pending; do not rely on exact fidelity for these types yet.
     - **`BIGINT UNSIGNED` above 2^63-1 stops the source.** The column maps to Avro `long`, which
       cannot hold values above 9223372036854775807. When the snapshot or CDC reads such a value,
       the source stops with `mysql.types.unsigned_overflow`, naming the table, column and value.
@@ -456,6 +465,26 @@ specification:
         description: |-
           Allows to force using a custom column to sort the snapshot. The column must be
           NOT NULL and the only column of a primary key or unique index.
+        type: string
+        default: ""
+        validations: []
+      - name: types.acceptChangeFrom
+        description: 'Accepts a change of the type configuration against the position''s type stamp. Set it to the name of the stamp being replaced, exactly as the refusal (mysql.types.stamp_mismatch) prints it: "legacy" or "strict/string/long". Leave it until a record under the new stamp has been acked; once the position carries the new stamp it matches nothing, so it cannot approve the next change. A change is never accepted while the position is in its snapshot phase.'
+        type: string
+        default: ""
+        validations: []
+      - name: types.bigintUnsigned
+        description: 'How BIGINT UNSIGNED is delivered: "long" (default), where a value above 2^63-1 stops the source with mysql.types.unsigned_overflow, or "string", the decimal digits. Legacy mode fixes it to long.'
+        type: string
+        default: ""
+        validations: []
+      - name: types.decimal
+        description: 'How DECIMAL and NUMERIC are delivered: "string" (default in strict mode), the exact decimal text, or "double", which loses digits beyond about 15 significant digits. Legacy mode fixes it to double. The Avro decimal logical type is not offered in this release.'
+        type: string
+        default: ""
+        validations: []
+      - name: types.mode
+        description: 'How values are typed: "strict" or "legacy". In strict mode a nullable column is the Avro union ["null", T] and a NULL is delivered as null, DECIMAL is its exact text, and the position carries a type stamp. In legacy mode a NULL is delivered as the zero value of its type and DECIMAL as a double (the behaviour of every earlier release); it is kept for existing pipelines and removed two releases after types.mode was introduced. A pipeline that resumes from a position takes the mode of the position''s stamp (an unstamped position is legacy) and refuses a different setting unless types.acceptChangeFrom names the stamp being replaced. A pipeline with no position and no types.mode runs as legacy with a warning in this release, and is refused in the next one: set types.mode=strict.'
         type: string
         default: ""
         validations: []

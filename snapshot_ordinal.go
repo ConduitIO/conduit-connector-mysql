@@ -152,6 +152,53 @@ func orNone(def string) string {
 	return def
 }
 
+// unsignedBigintKeys returns which of the key columns are BIGINT UNSIGNED.
+func unsignedBigintKeys(ctx context.Context, db *sqlx.DB, table string, columns []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(columns))
+	for _, col := range columns {
+		var def string
+		err := db.GetContext(ctx, &def, `
+			SELECT COLUMN_TYPE FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, table, col)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the type of key column %q of table %q: %w", col, table, err)
+		}
+		d := strings.ToLower(def)
+		out[col] = strings.HasPrefix(d, "bigint") && strings.Contains(d, "unsigned")
+	}
+	return out, nil
+}
+
+// bindKeyValue is the value a key is bound as in the paging query. A BIGINT
+// UNSIGNED key above 2^63-1 comes from the driver as its decimal digits (it has no
+// Go integer type for it) and is bound as a uint64, never as an untyped string and
+// never inside CAST(? AS UNSIGNED) over a prepared string, which MySQL evaluates
+// as a signed 64-bit value and which loses every row above 2^63-1 (observed in the
+// design's resume spike).
+//
+// guard: unsigned-key-typed-bind tests=TestSnapshotResume_UnsignedKeysAbove2Pow63
+func bindKeyValue(unsigned bool, v any) (any, error) {
+	if !unsigned {
+		return v, nil
+	}
+	switch x := v.(type) {
+	case []byte:
+		return parseUnsignedKey(string(x))
+	case string:
+		return parseUnsignedKey(x)
+	default:
+		return v, nil
+	}
+}
+
+func parseUnsignedKey(s string) (any, error) {
+	u, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("the key of a BIGINT UNSIGNED column is not an unsigned integer: %w", numberCause(err))
+	}
+	return u, nil
+}
+
 // asOrdinal converts a key number as the driver returns it, or as a position
 // stores it, to uint64. ok is false for anything else, such as the label of an
 // ENUM saved by an earlier version.

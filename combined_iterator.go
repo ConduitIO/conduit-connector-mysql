@@ -54,6 +54,9 @@ type combinedIteratorConfig struct {
 
 	// coverage is stamped on CDC positions; see resolveCoverage.
 	coverage *common.TableCoverage
+
+	// types is the resolved type configuration.
+	types *typesState
 }
 
 func newCombinedIterator(
@@ -68,6 +71,7 @@ func newCombinedIterator(
 		db:                  config.db,
 		startPosition:       config.startCdcPosition,
 		coverage:            config.coverage,
+		types:               config.types,
 		serverUUID:          config.serverUUID,
 		serverID:            parseServerID(config.serverID),
 		gtidSet:             config.gtidSet,
@@ -98,6 +102,7 @@ func newCombinedIterator(
 		startPosition:    config.startSnapshotPosition,
 		database:         config.database,
 		serverID:         config.serverID,
+		types:            config.types,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create snapshot iterator: %w", err)

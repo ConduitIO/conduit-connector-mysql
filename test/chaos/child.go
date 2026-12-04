@@ -44,6 +44,11 @@ const (
 	envTable = "MYSQL_CHAOS_TABLE"
 	envPark  = "MYSQL_CHAOS_PARK"
 	envDSN   = "MYSQL_TEST_DSN"
+	// envTypesMode and envTypesAccept set types.mode and types.acceptChangeFrom
+	// when non-empty. The parent sets them for this build's children only: a
+	// release that predates the settings rejects an unknown parameter.
+	envTypesMode   = "MYSQL_CHAOS_TYPES_MODE"
+	envTypesAccept = "MYSQL_CHAOS_TYPES_ACCEPT"
 	// envAllowUnverified, "1", sets cdc.allowUnverifiedServer when the build
 	// has it.
 	envAllowUnverified = "MYSQL_CHAOS_ALLOW_UNVERIFIED"
@@ -123,6 +128,12 @@ func child() error {
 		// snapshot and inside one binlog event.
 		"sdk.batch.size":  batchSize(),
 		"sdk.batch.delay": "100ms",
+	}
+	if v := os.Getenv(envTypesMode); v != "" {
+		cfg["types.mode"] = v
+	}
+	if v := os.Getenv(envTypesAccept); v != "" {
+		cfg["types.acceptChangeFrom"] = v
 	}
 	// A release-written position does not name its server and is refused
 	// (mysql.cdc.position_server_unverified) unless the operator allows it. The

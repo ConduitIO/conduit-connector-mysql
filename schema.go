@@ -17,6 +17,7 @@ package mysql
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-mysql/common"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/conduitio/conduit-connector-sdk/schema"
 	mysqlschema "github.com/go-mysql-org/go-mysql/schema"
@@ -38,11 +40,17 @@ type schemaMapper struct {
 	colTypes map[string]*avroNamedType
 	// table is the table the schema describes, for error messages.
 	table string
+	// types is the type configuration the schema and the values follow.
+	types *typesState
 }
 
-func newSchemaMapper() *schemaMapper {
+func newSchemaMapper(types *typesState) *schemaMapper {
+	if types == nil {
+		types = legacyTypes()
+	}
 	return &schemaMapper{
 		colTypes: make(map[string]*avroNamedType),
+		types:    types,
 	}
 }
 
@@ -50,6 +58,15 @@ type avroType struct {
 	Type   avro.Type
 	isBit  bool
 	isDate bool
+
+	// isDecimal marks DECIMAL and NUMERIC. Under types.decimal=string they are
+	// carried as the exact decimal text (see formatDecimal), under double as a
+	// double (see shapeColumns).
+	isDecimal bool
+
+	// unsignedBigint marks BIGINT UNSIGNED, which is a long, or a string under
+	// types.bigintUnsigned=string.
+	unsignedBigint bool
 }
 
 var sqlColtypeToAvroTypeMap = map[string]avroType{
@@ -64,11 +81,11 @@ var sqlColtypeToAvroTypeMap = map[string]avroType{
 	"UNSIGNED SMALLINT":  {Type: avro.Int},
 	"UNSIGNED MEDIUMINT": {Type: avro.Int},
 	"UNSIGNED INT":       {Type: avro.Long},
-	"UNSIGNED BIGINT":    {Type: avro.Long},
+	"UNSIGNED BIGINT":    {Type: avro.Long, unsignedBigint: true},
 
 	"FLOAT":   {Type: avro.Float},
-	"DECIMAL": {Type: avro.Double},
-	"NUMERIC": {Type: avro.Double},
+	"DECIMAL": {Type: avro.Double, isDecimal: true},
+	"NUMERIC": {Type: avro.Double, isDecimal: true},
 	"DOUBLE":  {Type: avro.Double},
 	"BIT":     {Type: avro.Fixed, isBit: true},
 
@@ -105,6 +122,26 @@ type avroNamedType struct {
 	avroType
 	Name string
 
+	// nullable: strict mode only. The column may hold NULL, so its Avro field is
+	// a union with null and a NULL is carried as nil. Set by shapeColumns from
+	// information_schema; a NOT NULL column stays bare.
+	nullable bool
+
+	// precision and scale of a DECIMAL column, for the mysql.type field property.
+	precision, scale int
+
+	// enumValues and setValues are the members of an ENUM or SET column, from the
+	// table definition canal read. A binlog row carries an ENUM as the index of its
+	// label and a SET as a bit mask; the snapshot's driver returns the text.
+	enumValues, setValues []string
+
+	// props are Avro field properties (strict mode: "mysql.type" on a DECIMAL).
+	// Advisory: a processor that re-encodes the record drops them.
+	props map[string]any
+
+	// shaped: shapeColumns has applied the type configuration.
+	shaped bool
+
 	// dbType is the driver's type name for the column, lowercase and without
 	// "unsigned". Empty when the column did not come from a query.
 	dbType string
@@ -122,13 +159,17 @@ func sqlxRowsToAvroCol(rows *sqlx.Rows) ([]*avroNamedType, error) {
 		if !ok {
 			return nil, fmt.Errorf(
 				"failed to retrieve column type %s for %s",
-				colType.DatabaseTypeName(), colType.Name())
+				colType.DatabaseTypeName(), colType.Name(),
+			)
 		}
 
 		avroCol := &avroNamedType{
 			avroType: avroType,
 			Name:     colType.Name(),
 			dbType:   strings.TrimPrefix(strings.ToLower(colType.DatabaseTypeName()), "unsigned "),
+		}
+		if precision, scale, ok := colType.DecimalSize(); ok && avroType.isDecimal {
+			avroCol.precision, avroCol.scale = int(precision), int(scale)
 		}
 		if colType.DatabaseTypeName() == "BIT" {
 			avroCol.isBit = true
@@ -144,7 +185,7 @@ var mysqlschemaTypeToAvroTypeMap = map[int]avroType{
 	// Numeric types
 	mysqlschema.TYPE_NUMBER:     {Type: avro.Int},
 	mysqlschema.TYPE_FLOAT:      {Type: avro.Float},
-	mysqlschema.TYPE_DECIMAL:    {Type: avro.Double},
+	mysqlschema.TYPE_DECIMAL:    {Type: avro.Double, isDecimal: true},
 	mysqlschema.TYPE_MEDIUM_INT: {Type: avro.Int},
 
 	// String types
@@ -198,42 +239,88 @@ func mysqlSchemaToAvroCol(tableCol mysqlschema.TableColumn) (*avroNamedType, err
 	}
 
 	avroColType := &avroNamedType{avroType: avroType, Name: tableCol.Name}
+	avroColType.precision, avroColType.scale = decimalSize(tableCol.RawType)
 	finalType, ok := rawTypeToAvroTypeMap[rawType]
 	if ok {
 		avroColType.Type = finalType
 	}
+	avroColType.unsignedBigint = rawType == "bigint unsigned"
+	avroColType.enumValues, avroColType.setValues = tableCol.EnumValues, tableCol.SetValues
 
 	return avroColType, nil
 }
 
 func colTypeToAvroField(avroCol *avroNamedType) (*avro.Field, error) {
-	if avroCol.isBit {
-		// Current limitations in the mysql driver that we use don't allow use
-		// to get the N from BIT(N) mysql columns. To track support for this
-		// feature refer to https://github.com/go-sql-driver/mysql/issues/1672
-		fixed8Size := 8
-
-		fixed, err := avro.NewFixedSchema(avroCol.Name+"_fixed", "", fixed8Size, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create fixed schema for bit column %s: %w", avroCol.Name, err)
+	fieldSchema, err := columnSchema(avroCol)
+	if err != nil {
+		return nil, err
+	}
+	if avroCol.nullable {
+		if fieldSchema, err = nullableOf(fieldSchema); err != nil {
+			return nil, fmt.Errorf("failed to create avro field for column %s: %w", avroCol.Name, err)
 		}
-
-		field, err := avro.NewField(avroCol.Name, fixed)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create avro field for bit column %s: %w", avroCol.Name, err)
-		}
-
-		return field, nil
 	}
 
-	primitive := avro.NewPrimitiveSchema(avroCol.Type, nil)
-
-	nameField, err := avro.NewField(avroCol.Name, primitive)
+	var opts []avro.SchemaOption
+	if avroCol.nullable {
+		opts = append(opts, avro.WithDefault(nil)) // a NULL column defaults to null
+	}
+	if avroCol.props != nil {
+		opts = append(opts, avro.WithProps(avroCol.props))
+	}
+	field, err := avro.NewField(avroCol.Name, fieldSchema, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create avro field for column %s: %w", avroCol.Name, err)
 	}
 
-	return nameField, nil
+	return field, nil
+}
+
+// columnSchema is the Avro type of a column, before nullability is applied.
+func columnSchema(avroCol *avroNamedType) (avro.Schema, error) {
+	if !avroCol.isBit {
+		return avro.NewPrimitiveSchema(avroCol.Type, nil), nil
+	}
+
+	// Current limitations in the mysql driver that we use don't allow use
+	// to get the N from BIT(N) mysql columns. To track support for this
+	// feature refer to https://github.com/go-sql-driver/mysql/issues/1672
+	const fixed8Size = 8
+
+	fixed, err := avro.NewFixedSchema(avroCol.Name+"_fixed", "", fixed8Size, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create fixed schema for bit column %s: %w", avroCol.Name, err)
+	}
+
+	return fixed, nil
+}
+
+// nullableOf is the Avro union of null and s, null first so that a NULL column's
+// default is null.
+func nullableOf(s avro.Schema) (avro.Schema, error) {
+	u, err := avro.NewUnionSchema([]avro.Schema{avro.NewPrimitiveSchema(avro.Null, nil), s})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create nullable union: %w", err)
+	}
+	return u, nil
+}
+
+// decimalSizeRe reads the precision and scale of "decimal(30,10)" or
+// "numeric(10, 2) unsigned".
+var decimalSizeRe = regexp.MustCompile(`(?i)^(?:decimal|numeric)\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)`)
+
+// decimalSize is the precision and scale of a DECIMAL column type; scale is 0 for
+// "decimal(10)", and both are 0 for anything else.
+func decimalSize(rawType string) (precision, scale int) {
+	m := decimalSizeRe.FindStringSubmatch(strings.TrimSpace(rawType))
+	if len(m) < 3 {
+		return 0, 0
+	}
+	precision, _ = strconv.Atoi(m[1])
+	if m[2] != "" {
+		scale, _ = strconv.Atoi(m[2])
+	}
+	return precision, scale
 }
 
 type schemaSubjectVersion struct {
@@ -284,6 +371,9 @@ func (s *schemaMapper) createSchema(
 		return s.schema, nil
 	}
 
+	if err := s.shapeColumns(ctx, mysqlCols); err != nil {
+		return nil, err
+	}
 	recordSchema, err := buildRecordSchema(table, mysqlCols)
 	if err != nil {
 		return nil, err
@@ -292,8 +382,16 @@ func (s *schemaMapper) createSchema(
 		s.colTypes[colType.Name] = colType
 	}
 
-	schema, err := schema.Create(
-		ctx, schema.TypeAvro, recordSchema.Name(), []byte(recordSchema.String()))
+	// Strict registers json.Marshal(recordSchema): String() is the canonical form
+	// and drops field defaults and properties. Legacy keeps String(), so its
+	// pipelines do not get a new schema version for nothing.
+	text := []byte(recordSchema.String())
+	if s.types.cfg.strict() {
+		if text, err = json.Marshal(recordSchema); err != nil {
+			return nil, fmt.Errorf("failed to marshal payload schema: %w", err)
+		}
+	}
+	schema, err := schema.Create(ctx, schema.TypeAvro, recordSchema.Name(), text)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payload schema: %w", err)
 	}
@@ -306,12 +404,61 @@ func (s *schemaMapper) createSchema(
 	return s.schema, nil
 }
 
+// shapeColumns applies the type configuration to the columns of a table: the Avro
+// type of a DECIMAL and of a BIGINT UNSIGNED, and, in strict mode, nullability
+// (from information_schema, for the snapshot and for CDC alike, so both build
+// the schema from one source of truth) and the DECIMAL's precision and scale as
+// a field property. It is idempotent per column.
+func (s *schemaMapper) shapeColumns(ctx context.Context, cols []*avroNamedType) error {
+	cfg := s.types.cfg
+
+	var nullable map[string]bool
+	if cfg.strict() {
+		names := make([]string, len(cols))
+		for i, c := range cols {
+			names[i] = c.Name
+		}
+		var err error
+		if nullable, err = s.types.columnNullability(ctx, s.table, names); err != nil {
+			return err
+		}
+	}
+
+	for _, c := range cols {
+		if c.shaped {
+			continue
+		}
+		c.shaped = true
+
+		if c.isDecimal {
+			c.Type = avro.Double
+			if cfg.Decimal == common.TypesDecimalString {
+				c.Type = avro.String
+			}
+			if cfg.strict() && c.precision > 0 {
+				c.props = map[string]any{"mysql.type": fmt.Sprintf("decimal(%d,%d)", c.precision, c.scale)}
+			}
+		}
+		if c.unsignedBigint && cfg.BigintUnsigned == common.TypesBigintString {
+			c.Type = avro.String
+		}
+		if cfg.strict() {
+			// nil map: no database (tests), every column is nullable.
+			n, known := nullable[strings.ToLower(c.Name)]
+			c.nullable = nullable == nil || (known && n)
+		}
+	}
+	return nil
+}
+
 // formatValue uses the stored avro types to format the incoming value as an
 // avro type. This way we can better control what the mysql driver returns. It
 // should be called after creating the schema, otherwise it won't do anything.
 //
 // It returns an error, and no value, for a value the column's schema type
 // cannot hold (see CodeUnsignedOverflow). The caller must not emit the record.
+//
+//nolint:maintidx // one switch over the Avro types, as before
 func (s *schemaMapper) formatValue(ctx context.Context, column string, value any) (any, error) {
 	t, found := s.colTypes[column]
 	if !found {
@@ -327,16 +474,24 @@ func (s *schemaMapper) formatValue(ctx context.Context, column string, value any
 	// dependencies. We need this to make sure that a row emitted in snapshot mode
 	// and updated in cdc mode have the same schema.
 
-	// We manually convert nil values into the go zero value equivalent so that
-	// we don't need to handle NULL complexity into the schema.
-	// However, we might want to reflect nullability of the datatype in the future.
 	if value == nil {
-		return defaultValueForType(t.Type), nil
+		return s.formatNull(column, t)
+	}
+
+	if t.isDecimal {
+		return s.formatDecimal(column, t, value)
+	}
+	if t.unsignedBigint && t.Type == avro.String {
+		return s.formatUnsignedString(column, value)
 	}
 
 	switch t.Type {
 	case avro.String:
 		switch v := value.(type) {
+		case int64:
+			if label, ok := enumSetLabel(t, v); ok {
+				return label, nil
+			}
 		case []uint8:
 			return string(v), nil
 		case string:
@@ -357,7 +512,9 @@ func (s *schemaMapper) formatValue(ctx context.Context, column string, value any
 			if v <= math.MaxInt32 && v >= math.MinInt32 {
 				return int32(v), nil
 			}
-			sdk.Logger(ctx).Warn().Msgf("value of type %T for column %s is out of range and cannot be encoded in avro int", v, t.Name)
+			if err := s.outOfRange(ctx, t, v); err != nil {
+				return nil, err
+			}
 
 		case int8:
 			return int32(v), nil
@@ -368,7 +525,9 @@ func (s *schemaMapper) formatValue(ctx context.Context, column string, value any
 				return int32(v), nil
 			}
 
-			sdk.Logger(ctx).Warn().Msgf("value of type %T for column %s is out of range and cannot be encoded in avro int", v, t.Name)
+			if err := s.outOfRange(ctx, t, v); err != nil {
+				return nil, err
+			}
 		case uint8:
 			return int32(v), nil
 		case uint16:
@@ -378,13 +537,17 @@ func (s *schemaMapper) formatValue(ctx context.Context, column string, value any
 				return int32(v), nil
 			}
 
-			sdk.Logger(ctx).Warn().Msgf("value of type %T for column %s is out of range and cannot be encoded in avro int", v, t.Name)
+			if err := s.outOfRange(ctx, t, v); err != nil {
+				return nil, err
+			}
 		case uint64:
 			if v <= math.MaxInt32 {
 				return int32(v), nil
 			}
 
-			sdk.Logger(ctx).Warn().Msgf("value of type %T for column %s is out of range and cannot be encoded in avro int", v, t.Name)
+			if err := s.outOfRange(ctx, t, v); err != nil {
+				return nil, err
+			}
 		}
 
 		return value, nil
@@ -477,22 +640,134 @@ func (s *schemaMapper) formatValue(ctx context.Context, column string, value any
 	return value, nil
 }
 
-// unsignedToLong converts an unsigned value to an Avro long, or fails with
-// CodeUnsignedOverflow.
+// formatNull is the value of a SQL NULL.
+//
+// Invariant 6: in strict mode a NULL stays NULL. In legacy mode it becomes the
+// type's zero value, which no consumer can tell from a real 0, "" or false: that
+// is what legacy keeps for existing pipelines (warned per column at Open) and
+// strict removes. A nil for a NOT NULL column can only mean the row image did not
+// carry the column; it halts instead of passing through.
+//
+// guard: null-stays-null tests=TestSchemaMapper_NullHandlingByMode|TestSource_TypesStrict_NullsAndDecimals
+func (s *schemaMapper) formatNull(column string, t *avroNamedType) (any, error) {
+	if !s.types.cfg.strict() {
+		return defaultValueForType(t.Type), nil
+	}
+	if !t.nullable {
+		return nil, newError(ErrNullInNotNull, CodeNullInNotNull, "binlog_row_image",
+			"set binlog_row_image=FULL on the server and for every writer session, and reconnect the writers; sessions "+
+				"keep the value they started with",
+			"column %s.%s is NOT NULL but its value arrived as NULL, which means the row image did not carry it",
+			s.table, column)
+	}
+	return nil, nil //nolint:nilnil // nil is the value: SQL NULL
+}
+
+// formatUnsignedString is a BIGINT UNSIGNED under types.bigintUnsigned=string: the
+// decimal digits, whatever the driver or canal hands over.
+func (s *schemaMapper) formatUnsignedString(column string, value any) (any, error) {
+	switch v := value.(type) {
+	case []byte:
+		if _, err := strconv.ParseUint(string(v), 10, 64); err != nil {
+			return nil, fmt.Errorf("column %s.%s: unexpected %d byte value for an unsigned bigint: %w", s.table, column, len(v), numberCause(err))
+		}
+		return string(v), nil
+	case uint64:
+		return strconv.FormatUint(v, 10), nil
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10), nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	case int:
+		return strconv.Itoa(v), nil
+	case string:
+		return v, nil
+	}
+	return value, nil
+}
+
+// outOfRange handles an integer outside its Avro type. Strict halts with the
+// overflow error; legacy keeps logging and passing the raw value on.
+//
+// Invariant 6: a value the schema type cannot hold is never coerced silently.
+func (s *schemaMapper) outOfRange(ctx context.Context, t *avroNamedType, v any) error {
+	if s.types.cfg.strict() {
+		return s.overflowError(t.Name, fmt.Sprintf("a value of type %T outside the range of its Avro int", v))
+	}
+	sdk.Logger(ctx).Warn().Msgf("value of type %T for column %s is out of range and cannot be encoded in avro int", v, t.Name)
+	return nil
+}
+
+// formatDecimal carries a DECIMAL or NUMERIC value: the exact decimal text under
+// types.decimal=string, a double otherwise.
+//
+// A snapshot's driver returns the digits as bytes; go-mysql returns a DECIMAL
+// column of a binlog row as its exact text with the column's scale (UseDecimal is
+// off, see common.buildCanalConfig), so both paths give the same text for the same
+// row.
+//
+// Invariant 6: a float is refused where the text is wanted. The binlog parser of a
+// compressed transaction can hand a DECIMAL over as a float64 (go-mysql decodes
+// the payload with a fresh parser that drops canal's options,
+// ConduitIO/go-mysql#1), and a float has already lost digits; rounding it into
+// text would be the silent coercion strict removes. Under double, text that does
+// not parse halts; it never falls back to the raw value.
+func (s *schemaMapper) formatDecimal(column string, t *avroNamedType, value any) (any, error) {
+	if t.Type == avro.String {
+		switch v := value.(type) {
+		case []byte:
+			return string(v), nil
+		case string:
+			return v, nil
+		default:
+			return nil, newError(ErrLossyDecimal, CodeLossyDecimal, "tables",
+				"turn off binlog_transaction_compression for the writing sessions, or exclude the table, until the "+
+					"binlog decoder carries decimals through compressed transactions exactly (ConduitIO/go-mysql#1)",
+				"column %s.%s arrived as a %T, which has already lost the exact decimal; the source stopped instead "+
+					"of emitting a rounded value", s.table, column, value)
+		}
+	}
+
+	notNumber := func() error {
+		return newError(ErrLossyDecimal, CodeLossyDecimal, "types.decimal",
+			"the value cannot be read as a number; use types.decimal=string, or fix the data",
+			"column %s.%s: a DECIMAL value does not parse as a double; the source stopped instead of emitting it raw",
+			s.table, column)
+	}
+	switch v := value.(type) {
+	case float64:
+		return v, nil
+	case []byte:
+		f, err := strconv.ParseFloat(string(v), 64)
+		if err != nil {
+			return nil, notNumber()
+		}
+		return f, nil
+	case string:
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return nil, notNumber()
+		}
+		return f, nil
+	case interface{ Float64() (float64, bool) }:
+		f, _ := v.Float64()
+		return f, nil
+	default:
+		return nil, notNumber()
+	}
+}
+
+// unsignedToLong converts an unsigned value to an Avro long, or fails with the
+// overflow error.
 //
 // Invariant 6: a value the schema type cannot represent halts the source with
-// CodeUnsignedOverflow. It is never wrapped, truncated or folded into another
-// number, in a snapshot or in CDC.
+// mysql.types.unsigned_overflow. It is never wrapped, truncated or folded into
+// another number, in a snapshot or in CDC, in either types mode.
 func (s *schemaMapper) unsignedToLong(column string, v uint64) (any, error) {
 	if v <= math.MaxInt64 {
 		return int64(v), nil
 	}
-	return nil, newError(ErrUnsignedOverflow, CodeUnsignedOverflow, "tables",
-		"exclude the table from `tables` (for example \"*,-^"+s.table+"$\") or bring the column's values to "+
-			"9223372036854775807 or below, then restart. Lossless handling of the full BIGINT UNSIGNED range is "+
-			"tracked in ConduitIO/conduit-connector-mysql#86",
-		"column %s.%s holds a value above the largest value its schema type (Avro long) can hold "+
-			"(9223372036854775807); the source stopped instead of emitting a wrong value", s.table, column)
+	return nil, s.overflowError(column, "a value above 9223372036854775807, the largest Avro long")
 }
 
 func defaultValueForType(t avro.Type) any {
@@ -515,10 +790,6 @@ func defaultValueForType(t avro.Type) any {
 		return float64(0)
 	case avro.Boolean:
 		return false
-	case avro.Null:
-		return nil
-	case avro.Record, avro.Error, avro.Ref, avro.Enum, avro.Fixed, avro.Union:
-		return nil
 	default:
 		return nil
 	}
@@ -532,4 +803,32 @@ func int64ToBytes(i int64) []byte {
 	v := uint64(i)
 	binary.BigEndian.PutUint64(bs[:], v)
 	return bs[:]
+}
+
+// enumSetLabel is the text of an ENUM or SET value that arrived as a number, as a
+// binlog row carries it: the 1-based index of an ENUM's label (0 is the empty
+// error value), the bit mask of a SET's members (bit i is member i). It is the
+// text the snapshot returns for the same row, so both paths agree. ok is false for
+// any other column, and for a number the definition has no label for.
+func enumSetLabel(t *avroNamedType, v int64) (string, bool) {
+	switch {
+	case t.enumValues != nil:
+		if v == 0 {
+			return "", true
+		}
+		if v < 0 || int(v) > len(t.enumValues) {
+			return "", false
+		}
+		return t.enumValues[v-1], true
+	case t.setValues != nil:
+		var members []string
+		for i, m := range t.setValues {
+			if v&(1<<uint(i)) != 0 {
+				members = append(members, m)
+			}
+		}
+		return strings.Join(members, ","), true
+	default:
+		return "", false
+	}
 }

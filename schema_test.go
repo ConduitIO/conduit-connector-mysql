@@ -17,6 +17,7 @@ package mysql
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,18 +28,35 @@ import (
 	"github.com/matryer/is"
 )
 
-func field(is *is.I, fieldName string, t avro.Type) *avro.Field {
-	field, err := avro.NewField(fieldName, avro.NewPrimitiveSchema(t, nil))
+// nullableField is a field of the union of null and t: the schema of a column
+// that may hold NULL.
+func nullableField(is *is.I, fieldName string, t avro.Type) *avro.Field {
+	u, err := avro.NewUnionSchema([]avro.Schema{avro.NewPrimitiveSchema(avro.Null, nil), avro.NewPrimitiveSchema(t, nil)})
+	is.NoErr(err)
+	field, err := avro.NewField(fieldName, u, avro.WithDefault(nil))
 	is.NoErr(err)
 
 	return field
 }
 
-func fixed8ByteField(is *is.I, fieldName string) *avro.Field {
-	fixed, err := avro.NewFixedSchema(fieldName+"_fixed", "", 8, nil)
+// nullableDecimalField is a nullable DECIMAL(p,s) under types.decimal=string: the
+// union with null, default null, and the mysql.type property.
+func nullableDecimalField(is *is.I, fieldName string, p, sc int) *avro.Field {
+	u, err := avro.NewUnionSchema([]avro.Schema{avro.NewPrimitiveSchema(avro.Null, nil), avro.NewPrimitiveSchema(avro.String, nil)})
+	is.NoErr(err)
+	field, err := avro.NewField(fieldName, u, avro.WithDefault(nil),
+		avro.WithProps(map[string]any{"mysql.type": fmt.Sprintf("decimal(%d,%d)", p, sc)}))
 	is.NoErr(err)
 
-	field, err := avro.NewField(fieldName, fixed)
+	return field
+}
+
+func nullableFixed8ByteField(is *is.I, fieldName string) *avro.Field {
+	fixed, err := avro.NewFixedSchema(fieldName+"_fixed", "", 8, nil)
+	is.NoErr(err)
+	u, err := avro.NewUnionSchema([]avro.Schema{avro.NewPrimitiveSchema(avro.Null, nil), fixed})
+	is.NoErr(err)
+	field, err := avro.NewField(fieldName, u, avro.WithDefault(nil))
 	is.NoErr(err)
 
 	return field
@@ -53,7 +71,7 @@ func toMap(is *is.I, bs []byte) map[string]any {
 
 func expectedKeyRecordSchema(is *is.I, tableName string) map[string]any {
 	recordSchema, err := avro.NewRecordSchema(tableName+"_key", "mysql", []*avro.Field{
-		field(is, "f1", avro.String),
+		nullableField(is, "f1", avro.String),
 	})
 	is.NoErr(err)
 
@@ -140,68 +158,68 @@ type SchemaAllTypes struct {
 func expectedPayloadRecordSchema(is *is.I, tableName string) map[string]any {
 	fields := []*avro.Field{
 		// Signed Numeric Types
-		field(is, "tiny_int_col", avro.Int),
-		field(is, "small_int_col", avro.Int),
-		field(is, "medium_int_col", avro.Int),
-		field(is, "int_col", avro.Int),
-		field(is, "big_int_col", avro.Long),
+		nullableField(is, "tiny_int_col", avro.Int),
+		nullableField(is, "small_int_col", avro.Int),
+		nullableField(is, "medium_int_col", avro.Int),
+		nullableField(is, "int_col", avro.Int),
+		nullableField(is, "big_int_col", avro.Long),
 
 		// Signed Numeric Types with n-digits
-		field(is, "tiny_int_d_col", avro.Int),
-		field(is, "small_int_d_col", avro.Int),
-		field(is, "medium_int_d_col", avro.Int),
-		field(is, "int_d_col", avro.Int),
-		field(is, "big_int_d_col", avro.Long),
+		nullableField(is, "tiny_int_d_col", avro.Int),
+		nullableField(is, "small_int_d_col", avro.Int),
+		nullableField(is, "medium_int_d_col", avro.Int),
+		nullableField(is, "int_d_col", avro.Int),
+		nullableField(is, "big_int_d_col", avro.Long),
 
 		// Unsigned Numeric Types
-		field(is, "utiny_int_col", avro.Int),
-		field(is, "usmall_int_col", avro.Int),
-		field(is, "umedium_int_col", avro.Int),
-		field(is, "uint_col", avro.Long),
-		field(is, "ubig_int_col", avro.Long),
+		nullableField(is, "utiny_int_col", avro.Int),
+		nullableField(is, "usmall_int_col", avro.Int),
+		nullableField(is, "umedium_int_col", avro.Int),
+		nullableField(is, "uint_col", avro.Long),
+		nullableField(is, "ubig_int_col", avro.Long),
 
-		field(is, "decimal_col", avro.Double),
-		field(is, "float_col", avro.Float),
-		field(is, "double_col", avro.Double),
+		nullableDecimalField(is, "decimal_col", 10, 2),
+		nullableField(is, "float_col", avro.Float),
+		nullableField(is, "double_col", avro.Double),
 
 		// Unsigned Numeric Types with n-digits
-		field(is, "utiny_int_d_col", avro.Int),
-		field(is, "usmall_int_d_col", avro.Int),
-		field(is, "umedium_int_d_col", avro.Int),
-		field(is, "uint_d_col", avro.Long),
-		field(is, "ubig_int_d_col", avro.Long),
+		nullableField(is, "utiny_int_d_col", avro.Int),
+		nullableField(is, "usmall_int_d_col", avro.Int),
+		nullableField(is, "umedium_int_d_col", avro.Int),
+		nullableField(is, "uint_d_col", avro.Long),
+		nullableField(is, "ubig_int_d_col", avro.Long),
 
-		field(is, "double_d_col", avro.Double),
+		nullableField(is, "double_d_col", avro.Double),
 
-		fixed8ByteField(is, "bit1_col"),
-		fixed8ByteField(is, "bit8_col"),
-		fixed8ByteField(is, "bit64_col"),
+		nullableFixed8ByteField(is, "bit1_col"),
+		nullableFixed8ByteField(is, "bit8_col"),
+		nullableFixed8ByteField(is, "bit64_col"),
 
 		// String Types
-		field(is, "char_col", avro.String),
-		field(is, "varchar_col", avro.String),
-		field(is, "tiny_text_col", avro.String),
-		field(is, "text_col", avro.String),
-		field(is, "medium_text_col", avro.String),
-		field(is, "long_text_col", avro.String),
+		nullableField(is, "char_col", avro.String),
+		nullableField(is, "varchar_col", avro.String),
+		nullableField(is, "tiny_text_col", avro.String),
+		nullableField(is, "text_col", avro.String),
+		nullableField(is, "medium_text_col", avro.String),
+		nullableField(is, "long_text_col", avro.String),
 
 		// Binary Types
-		field(is, "binary_col", avro.Bytes),
-		field(is, "varbinary_col", avro.Bytes),
-		field(is, "tiny_blob_col", avro.Bytes),
-		field(is, "blob_col", avro.Bytes),
-		field(is, "medium_blob_col", avro.Bytes),
-		field(is, "long_blob_col", avro.Bytes),
+		nullableField(is, "binary_col", avro.Bytes),
+		nullableField(is, "varbinary_col", avro.Bytes),
+		nullableField(is, "tiny_blob_col", avro.Bytes),
+		nullableField(is, "blob_col", avro.Bytes),
+		nullableField(is, "medium_blob_col", avro.Bytes),
+		nullableField(is, "long_blob_col", avro.Bytes),
 
 		// Date and Time Types
-		field(is, "date_col", avro.String),
-		field(is, "time_col", avro.String),
-		field(is, "datetime_col", avro.String),
-		field(is, "timestamp_col", avro.String),
-		field(is, "year_col", avro.Int),
+		nullableField(is, "date_col", avro.String),
+		nullableField(is, "time_col", avro.String),
+		nullableField(is, "datetime_col", avro.String),
+		nullableField(is, "timestamp_col", avro.String),
+		nullableField(is, "year_col", avro.Int),
 
 		// Other Types
-		field(is, "json_col", avro.String),
+		nullableField(is, "json_col", avro.String),
 	}
 
 	recordSchema, err := avro.NewRecordSchema(tableName+"_payload", "mysql", fields)
@@ -250,7 +268,7 @@ func allTypesSnapshotTestData() map[string]any {
 		"double_d_col": 12345678.22,
 
 		"float_col":       float32(123.5),
-		"decimal_col":     123.5,
+		"decimal_col":     "123.50",
 		"double_col":      123.5,
 		"char_col":        "char",
 		"varchar_col":     "varchar",
@@ -312,7 +330,7 @@ func TestSchema_Payload_SQLX_Rows(t *testing.T) {
 	is.NoErr(err)
 
 	// Test payload schema
-	payloadSchemaManager := newSchemaMapper()
+	payloadSchemaManager := newSchemaMapper(strictTypes())
 	_, err = payloadSchemaManager.createPayloadSchema(ctx, tableName, colTypes)
 	is.NoErr(err)
 
@@ -359,7 +377,7 @@ func TestSchema_Payload_canal_RowsEvent(t *testing.T) {
 		avroCols[i] = avroCol
 	}
 
-	payloadSchemaManager := newSchemaMapper()
+	payloadSchemaManager := newSchemaMapper(strictTypes())
 	_, err := payloadSchemaManager.createPayloadSchema(ctx, tableName, avroCols)
 	is.NoErr(err)
 
@@ -401,7 +419,7 @@ func TestSchema_Key(t *testing.T) {
 	colTypes, err := sqlxRowsToAvroCol(rows)
 	is.NoErr(err)
 
-	keySchemaManager := newSchemaMapper()
+	keySchemaManager := newSchemaMapper(strictTypes())
 
 	var f1Col *avroNamedType
 	for _, colType := range colTypes {

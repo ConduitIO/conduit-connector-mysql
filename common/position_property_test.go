@@ -363,6 +363,10 @@ func TestPosition_PropertyVersionGate(t *testing.T) {
 		}
 		v := rapid.IntRange(0, CurrentPositionVersion+100).Draw(t, "version")
 		obj["version"] = json.RawMessage(strconv.Itoa(v))
+		if v >= StrictPositionVersion {
+			// the strict envelope carries its stamp; the gate is what is tested
+			obj["types"] = json.RawMessage(`{"mode":"strict","decimal":"string","bigint_unsigned":"long"}`)
+		}
 		raw, err := json.Marshal(obj)
 		if err != nil {
 			t.Fatal(err)
