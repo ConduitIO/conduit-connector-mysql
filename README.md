@@ -12,7 +12,7 @@ Snapshot mode is the first stage of the source sync process. It reads all rows
 from the configured tables as record snapshots.
 
 In snapshot mode, the record payload consists of
-[opencdc.StructuredData](https://conduit.io/docs/using/opencdc-record#structured-data),
+[opencdc.StructuredData](https://conduitdata.io/docs/using/opencdc-record#structured-data),
 with each key being a column and each value being that column's value.
 
 ### Change Data Capture mode
@@ -109,11 +109,13 @@ BIGINT UNSIGNED is `long`, or `string` with `types.bigintUnsigned=string`.
 - **legacy**: today's shapes, kept so existing consumers keep working: bare fields, `NULL` delivered as the zero value (`0`, `""`), `DECIMAL` as a double. It exists for migration only, warns once per affected column at every start, and is removed two releases after `types.mode` was introduced. Existing pipelines (any resume from an unstamped position) stay in legacy until the operator opts in. A pipeline with no position and no `types.mode` runs as legacy with a warning in this release and is refused in the next: set `types.mode=strict`. The binlog setting checks above are warnings in legacy mode in this release and refusals in the next.
 - `BIGINT UNSIGNED` above 2^63-1 stops the source with `mysql.types.unsigned_overflow` in both modes and both paths (the error names the remedy for where the pipeline is); `types.bigintUnsigned=string` carries every value.
 
+**There is no downgrade path for strict pipelines.** Their positions use envelope version 4, and v0.6.0 refuses them (`position version unsupported`). Legacy positions remain readable by v0.6.0. Before moving a pipeline to strict, decide that you will not roll the connector back below v0.7.0.
+
 **Switching an existing pipeline to strict.** Stop it, make destinations and consumers ready for the new schema version (`["null", T]` unions, decimals as strings), then set `types.mode=strict` and `types.acceptChangeFrom=legacy` and start. Leave the token until the log line `types stamp changed from legacy to strict/string/long` is followed by one reporting an acked record under the new stamp. A switch is refused while the position is in its snapshot phase (`mysql.types.switch_in_snapshot`): let the snapshot finish and one change event be acked, or create a new connector instance. The same procedure, with the stamp's name in `types.acceptChangeFrom` (`strict/string/long`), changes `types.decimal` or `types.bigintUnsigned`. Without the token the source stops with `mysql.types.stamp_mismatch`, which names the setting to add. An external Confluent-compatible registry under BACKWARD compatibility rejects a `double` to `string` change; the source stops. A processor that re-encodes a record infers a new schema from the values; set `sdk.schema.encode.payload.enabled=false` on it to keep the source's. Downgrading to a build before envelope version 4 is refused for a strict pipeline (`position version unsupported`).
 
 ### Record structure
 
-Records produced by the MySQL source connector contain the following [opencdc record structure](https://conduit.io/docs/using/opencdc-record):
+Records produced by the MySQL source connector contain the following [opencdc record structure](https://conduitdata.io/docs/using/opencdc-record):
 
 *   **Operation**: Indicates the type of change (`create`, `update`, `delete`, `snapshot`).
 *   **Payload**:
@@ -123,7 +125,7 @@ Records produced by the MySQL source connector contain the following [opencdc re
 *   **Position**: Represents the point in the data stream. It's a JSON object containing *either* a `snapshot_position` field *or* a `cdc_position` field, structured as described below.
 *   **Metadata**: Contains standard OpenCDC fields plus:
     *   `mysql.server.id`: (CDC only) The originating MySQL server ID from the replication event header.
-    *   [Key](https://conduit.io/docs/using/opencdc-record/#opencdckeyschema) and [payload](https://conduit.io/docs/using/opencdc-record/#opencdcpayloadschema) schema registry data.
+    *   [Key](https://conduitdata.io/docs/using/opencdc-record/#opencdckeyschema) and [payload](https://conduitdata.io/docs/using/opencdc-record/#opencdcpayloadschema) schema registry data.
 
 #### Snapshot Records
 
