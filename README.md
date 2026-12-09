@@ -1,5 +1,30 @@
 # Conduit Connector for MySQL
 
+## Compatible systems
+
+A system is listed as compatible only when a CI job runs this connector's
+integration suite against it. The jobs are in `.github/workflows/compat.yml`
+(and `test.yml` for the reference MySQL), and the images are pinned by digest.
+Nothing here is claimed from a vendor's documentation.
+
+| System | Version tested | Result | Caveats |
+| --- | --- | --- | --- |
+| MySQL | 8.0.39 | Pass (`test` job, every PR) | The reference. |
+| MariaDB | 11.8.10 (current LTS) | **Not supported: the source refuses it** | MariaDB has no `@@server_uuid`, so the source cannot bind a saved position to the server it was read from (ConduitIO/conduit-connector-mysql#269). It stops at every start with `mysql.server.identity_unavailable`. `compat (mariadb)` runs `TestSource_Open_RefusesMariaDB` against a real server to prove the refusal; without it a restore of an older backup could make the source skip events with no error. `cdc.allowUnverifiedServer` overrides the refusal and is not a supported configuration. |
+| Amazon Aurora MySQL, Google Cloud SQL for MySQL | | Untested, needs account | Not claimed. They need a cloud account, which CI does not have. |
+
+What the full suite does against MariaDB (11.8.10, run once by hand with
+`MYSQL_TEST_DSN` pointed at it, binlog row format and `binlog_row_metadata=FULL`
+on): 87 root-package failures, 142 of the source opens refused with
+`mysql.server.identity_unavailable`. The gaps beyond that refusal, which a
+MariaDB profile would have to close first: the compressed-transaction tests use
+`binlog_transaction_compression`, a MySQL-only variable (error 1193); the
+destination tests read their results back through the source, so they cannot run
+on MariaDB until the source accepts it; and the field-name collation cases
+(`TestDestination_FieldNamesResolveLikeMySQL`) differ. MariaDB's default
+`max_connections` (151) is also too low for the suite. None of this is claimed
+as supported.
+
 <!-- readmegen:description -->
 ## Source
 

@@ -1,0 +1,58 @@
+name: compat
+
+# "Works with X" is claimed only for what a job here runs against X. README,
+# "Compatible systems", lists exactly these jobs. Update a digest and the README
+# row together.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    paths:
+      - 'test/compat/**'
+      - '.github/workflows/compat.yml'
+      - 'server_version*.go'
+      - 'source.go'
+      - 'mariadb_integration_test.go'
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # MariaDB is not supported: it has no @@server_uuid (#269), so the source
+  # refuses it. This job proves the refusal against a real server and fails if
+  # the refusal goes away, which is when the README row must be revisited.
+  mariadb:
+    name: compat (mariadb)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Start MariaDB
+        env:
+          # mariadb:11.8.10, the current LTS
+          COMPAT_MARIADB_IMAGE: mariadb@sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24
+        run: docker compose -p mycompat-mariadb -f test/compat/docker-compose.mariadb.yml up -d --wait --quiet-pull
+
+      - name: The source refuses MariaDB with mysql.server.identity_unavailable
+        env:
+          MARIADB_TEST_DSN: root:meroxaadmin@tcp(127.0.0.1:56300)/meroxadb
+        run: |
+          set -o pipefail
+          go test -race -count=1 -run '^TestSource_Open_RefusesMariaDB$' -v . | tee mariadb.log
+          # A skipped test is not a proof.
+          grep -q -- '--- PASS: TestSource_Open_RefusesMariaDB' mariadb.log
+
+      - name: Stop MariaDB
+        if: always()
+        env:
+          COMPAT_MARIADB_IMAGE: mariadb
+        run: docker compose -p mycompat-mariadb -f test/compat/docker-compose.mariadb.yml down -v

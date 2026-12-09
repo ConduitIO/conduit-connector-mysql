@@ -1,0 +1,25 @@
+# MariaDB, for the compatible-systems job (.github/workflows/compat.yml). The
+# image is passed as COMPAT_MARIADB_IMAGE and pinned to a digest in the workflow.
+# Binary logging is off by default in this image; the flags are what the source
+# requires of any server (README, "MySQL Server Requirements").
+services:
+  mariadb:
+    image: ${COMPAT_MARIADB_IMAGE:?set COMPAT_MARIADB_IMAGE}
+    command:
+      - --log-bin=mariadb-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --binlog-row-metadata=FULL
+      - --server-id=1
+    environment:
+      MARIADB_DATABASE: meroxadb
+      MARIADB_USER: meroxauser
+      MARIADB_PASSWORD: meroxapass
+      MARIADB_ROOT_PASSWORD: meroxaadmin
+    ports:
+      - '${COMPAT_MARIADB_PORT:-56300}:3306'
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 2s
+      timeout: 20s
+      retries: 30
