@@ -20,7 +20,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -55,8 +54,7 @@ func (h *harness) startExpectingExit(bin string) (error, string) { //nolint:revi
 	case err := <-c.done:
 		return err, c.log.String()
 	case <-time.After(60 * time.Second):
-		_ = c.cmd.Process.Kill()
-		h.t.Fatalf("the child neither started nor stopped within 60s\n%s", c.log.String())
+		h.t.Fatalf("the child neither started nor stopped within 60s\n%s", c.killLog())
 	}
 	return nil, ""
 }
@@ -175,13 +173,10 @@ func TestSIGKILL_TypesModeSwitch(t *testing.T) {
 }
 
 // TestSIGKILL_TypesStrictPositionRefusedByRelease: a position stored in strict
-// mode is envelope version 4, which the last release refuses (it reads up to 3):
-// the downgrade is refused loudly, never misread.
+// mode is envelope version 4, which v0.6.0, the last release before strict mode,
+// refuses (it reads up to 2): the downgrade is refused loudly, never misread.
 func TestSIGKILL_TypesStrictPositionRefusedByRelease(t *testing.T) {
-	baseChild := os.Getenv(envBaseChild)
-	if baseChild == "" {
-		t.Skip(envBaseChild + " is not set; the nightly chaos-upgrade workflow builds it")
-	}
+	baseChild := preV4Child(t)
 	db, err := sql.Open("mysql", testDSN())
 	if err != nil {
 		t.Fatal(err)

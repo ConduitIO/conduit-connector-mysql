@@ -86,7 +86,29 @@ jobs:
           cp -r test/chaos/cmd "$RUNNER_TEMP/base/test/chaos/"
           go -C "$RUNNER_TEMP/base" build -tags chaos -o "$RUNNER_TEMP/base-child" ./test/chaos/cmd/chaos-child
 
+      # The format-boundary tests (a strict, envelope v4 position refused by a
+      # release; a position that names no server refused by this build) need a
+      # release from before #262 and #265. The latest release stopped being one
+      # at v0.7.0 (#274), so they run against v0.6.0, pinned. The check refuses a
+      # pin that already contains either change, in which case the refusal could
+      # never happen and the tests would only time out.
+      - name: Build the pre-v4 release's child
+        run: |
+          pre_v4=v0.6.0
+          for change in b08574f d6d3a34; do
+            if git merge-base --is-ancestor "$change" "$pre_v4"; then
+              echo "::error::$pre_v4 contains $change; it is not a release from before the format boundary"
+              exit 1
+            fi
+          done
+          git worktree add "$RUNNER_TEMP/pre-v4" "$pre_v4"
+          mkdir -p "$RUNNER_TEMP/pre-v4/test/chaos"
+          cp test/chaos/child.go test/chaos/store.go test/chaos/doc.go "$RUNNER_TEMP/pre-v4/test/chaos/"
+          cp -r test/chaos/cmd "$RUNNER_TEMP/pre-v4/test/chaos/"
+          go -C "$RUNNER_TEMP/pre-v4" build -tags chaos -o "$RUNNER_TEMP/pre-v4-child" ./test/chaos/cmd/chaos-child
+
       - name: Upgrade and downgrade
         env:
           MYSQL_CHAOS_BASE_CHILD: ${{ runner.temp }}/base-child
+          MYSQL_CHAOS_PRE_V4_CHILD: ${{ runner.temp }}/pre-v4-child
         run: go test -v -race -count=1 -timeout 20m -tags chaos -run 'TestSIGKILL_(Upgrade|TypesStrictPositionRefused)' ./test/chaos/
