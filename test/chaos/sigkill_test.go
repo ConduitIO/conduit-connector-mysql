@@ -72,6 +72,15 @@ type childProc struct {
 	log  *bytes.Buffer
 }
 
+// killLog kills a child that is still running and returns its log once its
+// output is closed. Reading log while the child runs races with the copy into
+// it, so every timeout path reads the log through here.
+func (c *childProc) killLog() string {
+	_ = c.cmd.Process.Kill()
+	<-c.done
+	return c.log.String()
+}
+
 // start launches the next child from this build, parking at park ("" for
 // none).
 func (h *harness) start(park string) *childProc {
@@ -179,7 +188,7 @@ func (h *harness) awaitMarker(c *childProc, file, what string) error {
 		case err := <-c.done:
 			return &childExitError{run: h.run, what: what, err: err, log: c.log.String()}
 		case <-deadline:
-			return fmt.Errorf("run %d: child did not %s within 90s\n%s", h.run, what, c.log.String())
+			return fmt.Errorf("run %d: child did not %s within 90s\n%s", h.run, what, c.killLog())
 		case <-time.After(20 * time.Millisecond):
 		}
 		b, err := os.ReadFile(filepath.Join(h.dir, file))
@@ -365,7 +374,7 @@ func TestSIGKILL_ResumeWithoutLossOrRedelivery(t *testing.T) {
 			t.Fatalf("final run did not stop cleanly on SIGTERM: %v\n%s", err, c.log.String())
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatalf("final run did not stop within 30s of SIGTERM (invariant 7)\n%s", c.log.String())
+		t.Fatalf("final run did not stop within 30s of SIGTERM (invariant 7)\n%s", c.killLog())
 	}
 
 	verify(t, h.dir, h.table, total+20)

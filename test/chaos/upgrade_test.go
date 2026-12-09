@@ -37,6 +37,31 @@ import (
 // it; without it the test is skipped.
 const envBaseChild = "MYSQL_CHAOS_BASE_CHILD"
 
+// envPreV4Child names a build of cmd/chaos-child from v0.6.0, the last release
+// before position envelope version 4 (types.mode strict, #265) and before CDC
+// positions named their server (#262). The tests of that format boundary need a
+// release from before it. They used the latest release (envBaseChild) until
+// v0.7.0, which contains both changes, became the latest release: from then on
+// the release read the strict position and resumed it, and this build resumed the
+// release's server-named position, so neither refusal could happen (#274).
+const envPreV4Child = "MYSQL_CHAOS_PRE_V4_CHILD"
+
+// preV4Child returns the envPreV4Child build. It skips the test when no base
+// child is configured at all (a local run), and fails it when the latest
+// release's child is configured without this one: in the workflow a missing
+// build must not turn the refusal tests into skips that pass.
+func preV4Child(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv(envPreV4Child)
+	if bin == "" {
+		if os.Getenv(envBaseChild) != "" {
+			t.Fatalf("%s is set but %s is not; build v0.6.0's child as .github/workflows/chaos-upgrade.yml does", envBaseChild, envPreV4Child)
+		}
+		t.Skip(envPreV4Child + " is not set; the nightly chaos-upgrade workflow builds it")
+	}
+	return bin
+}
+
 // maxBaseDefects is how many sequences may be skipped because a child built
 // from the base crashed by itself before it parked. A base that crashes
 // more often than that is too broken to test an upgrade from.
@@ -183,7 +208,7 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 					t.Fatalf("final run did not stop cleanly on SIGTERM: %v\n%s", err, c.log.String())
 				}
 			case <-time.After(30 * time.Second):
-				t.Fatalf("final run did not stop within 30s of SIGTERM\n%s", c.log.String())
+				t.Fatalf("final run did not stop within 30s of SIGTERM\n%s", c.killLog())
 			}
 
 			if s.exact {
@@ -252,16 +277,13 @@ func releaseResnapshotted(t *testing.T, h *harness, baseRuns map[int]bool) bool 
 	return false
 }
 
-// TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting: a position the release
+// TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting: a position v0.6.0
 // wrote does not name its server, so this build must stop at Open with
 // mysql.cdc.position_server_unverified unless cdc.allowUnverifiedServer is set,
 // and must not deliver a record. It is the other half of the upgrade sequences,
 // which set the parameter for this build's children.
 func TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting(t *testing.T) {
-	baseChild := os.Getenv(envBaseChild)
-	if baseChild == "" {
-		t.Skip(envBaseChild + " is not set; the nightly chaos-upgrade workflow builds it")
-	}
+	baseChild := preV4Child(t)
 	db, err := sql.Open("mysql", testDSN())
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +295,7 @@ func TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting(t *testing.T) {
 	h.exec("CREATE TABLE " + h.table + " (id BIGINT NOT NULL PRIMARY KEY, v VARCHAR(32) NOT NULL)")
 	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+h.table) })
 
-	// The release stores the position of row 1 in change capture, then is killed.
+	// v0.6.0 stores the position of row 1 in change capture, then is killed.
 	c := h.startBinary(baseChild, "store_id:1")
 	h.waitMarker(c, openedFile, "open its source")
 	h.insertRange(1, 1)
@@ -291,8 +313,7 @@ func TestSIGKILL_UpgradeRefusesUnnamedPositionWithoutSetting(t *testing.T) {
 			t.Fatalf("this build resumed a position that names no server, without cdc.allowUnverifiedServer\n%s", c.log.String())
 		}
 	case <-time.After(60 * time.Second):
-		_ = c.cmd.Process.Kill()
-		t.Fatalf("this build neither started nor refused the position within 60s\n%s", c.log.String())
+		t.Fatalf("this build neither started nor refused the position within 60s\n%s", c.killLog())
 	}
 	if !strings.Contains(c.log.String(), "mysql.cdc.position_server_unverified") {
 		t.Fatalf("this build stopped, but not with mysql.cdc.position_server_unverified:\n%s", c.log.String())
