@@ -316,6 +316,10 @@ The source connector is in beta. This section states what it guarantees and what
   table, or bring the values into range, and restart. Versions before this one emitted a
   wrong number in the snapshot (18446744073709551615 came out as 3474867090068222261) and
   failed with an encoder error in CDC.
+  A pipeline in legacy mode that is still in its snapshot phase has no in-place switch to
+  `types.bigintUnsigned=string`; it stops with `mysql.types.unsigned_overflow_legacy_snapshot`, and the error says to
+  create a new connector instance with `types.mode=strict` and `types.bigintUnsigned=string` (the snapshot runs again,
+  so downstream sees duplicates), exclude the table, or fix the rows.
 
 ## Requirements and compatibility
 
@@ -337,6 +341,37 @@ The connector is tested against MySQL v8.0. Compatibility with older versions is
 - Recommended: `binlog_row_metadata=FULL` (MySQL 8.0.1+, MariaDB 10.5+). Without it the connector cannot
   detect every schema change that happened while it was stopped; see `mysql.cdc.row_columns_mismatch` below.
 - Tables must have **sortable** primary keys.
+
+### Saved position checks
+
+On every start the source checks that the saved CDC position still belongs to the server the DSN reaches. When it
+cannot show that, it stops with one of these codes instead of resuming at an offset that may name another history,
+which would skip records. All of them have the same fix unless the table says otherwise: point the DSN back at the
+server the position was read from, or clear the pipeline's position to snapshot every table again from this server
+(expect duplicates).
+
+| Code | When | What else you can do |
+| --- | --- | --- |
+| `mysql.cdc.position_other_server` | The position was read from another `@@server_uuid` than the one the DSN reaches (a failover, a changed address), or the binlog stream connects to a server that is not the one being read (also after an automatic reconnect). | Nothing more: a binlog file and offset mean nothing on another server. |
+| `mysql.cdc.position_not_in_server_history` | The server has the position's `@@server_uuid`, but the position's GTID set is not in its `@@gtid_executed`, or the server no longer runs with `gtid_mode=ON`. Most likely it was restored from a backup older than the position. | Restore the server to a state that contains the position. |
+| `mysql.cdc.position_event_mismatch` | The event at the saved binlog file and offset is not the event the position was written for (a restore under the same UUID, or a replaced binlog). | As above. |
+| `mysql.cdc.position_unanchored` | The position does not name the binlog event it points at (written by an older version), so it cannot be checked. | If the DSN reaches the server the position was read from and it was not restored from a backup, set `cdc.allowUnverifiedServer=true` once; positions written from then on name their event. |
+| `mysql.cdc.position_server_unverified` | The position does not say which server it was read from (written by a version before server identity). | The same one-time `cdc.allowUnverifiedServer=true`. |
+
+`cdc.allowUnverifiedServer` also lets a MariaDB server through (see above). With it set, a restore of a backup older
+than the saved position can make the source skip events silently.
+
+Two snapshot refusals follow the same rule of stopping instead of continuing on a position that no longer fits:
+
+- `mysql.snapshot.key_definition_changed`: an `ENUM`, `SET` or `BIT` key column was redefined after the snapshot
+  position was saved (or while it ran). The position holds such a key as its place in the definition, so the same
+  number would now name another value and a resume would skip rows. Restore the column definition and restart to
+  continue, or clear the position to snapshot every table again (expect duplicates). Do not `ALTER` the key column of
+  a table while its snapshot is in progress.
+- `mysql.snapshot.first_chunk_empty`: a table has rows (its `MIN` and `MAX` key exist) but the first chunk of the
+  snapshot returned none, so the key bounds and the paging query disagree. Exclude the table, or set
+  `tableConfig.<table>.sortingColumn` to a column of a plain type (an integer, text or date type); if rows were being
+  deleted, restart the pipeline.
 
 ### Partial row images
 
