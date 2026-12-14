@@ -9,7 +9,7 @@ require (
 	github.com/go-mysql-org/go-mysql v1.14.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/google/go-cmp v0.7.0
-	github.com/iskorotkov/avro/v2 v2.35.0
+	github.com/iskorotkov/avro/v2 v2.35.1
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/matryer/is v1.4.1
 	github.com/rs/zerolog v1.35.1
