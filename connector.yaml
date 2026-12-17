@@ -448,7 +448,7 @@ specification:
     - RELOAD
     - REPLICATION CLIENT
     - REPLICATION SLAVE
-  version: v0.7.0
+  version: v0.7.1
   author: Meroxa, Inc.
   source:
     parameters:
