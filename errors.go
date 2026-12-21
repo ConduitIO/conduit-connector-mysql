@@ -52,6 +52,13 @@ const (
 	// delivered, because what was delivered before is unknown.
 	CodeResumeEventNotFound = "mysql.cdc.resume_event_not_found"
 
+	// CodeCDCKeyColumnMissing: a binlog event's table has no column of the key
+	// the source resolved when it opened (the primary key, or the table's
+	// sortingColumn): it was dropped or renamed while the source ran. The source
+	// can neither build the record's key nor tell whether an update changed it,
+	// so it stops (#282).
+	CodeCDCKeyColumnMissing = "mysql.cdc.key_column_missing"
+
 	// CodeStreamLost: the binlog stream ended (a network drop, the server closed
 	// it) and the source stopped instead of reconnecting by itself. The restart
 	// verifies the server and resumes from the last acked position; nothing is
@@ -222,6 +229,21 @@ const resumeFix = "this is a connector bug; please report it with the position f
 
 func errResumeEventNotFound(format string, args ...any) *Error {
 	return newError(ErrResumeEventNotFound, CodeResumeEventNotFound, "position", resumeFix, format, args...)
+}
+
+// ErrCDCKeyColumnMissing is the sentinel for CodeCDCKeyColumnMissing.
+var ErrCDCKeyColumnMissing = errors.New("binlog event has no value for a key column")
+
+// errCDCKeyColumnMissing reports that column, a column of the table's key, is
+// not in the table's columns as of a binlog event.
+func errCDCKeyColumnMissing(schema, table, column, binlogFile string, endPos uint32) *Error {
+	return newError(ErrCDCKeyColumnMissing, CodeCDCKeyColumnMissing, sortingColumnPath(table),
+		"a column of the table's key was dropped or renamed while the source ran. Restart the pipeline: the "+
+			"connector reads the table's key again when it opens. Records after that carry the new key, so check "+
+			"that the destination's key matches it; rows written under the old key are not removed by the source",
+		"the binlog event for table %s.%s in %s (event end offset %d) has no column %q, which is part of the key the "+
+			"source uses for the table, so the record's key cannot be built and an update cannot be told to change it or not",
+		schema, table, binlogFile, endPos, column)
 }
 
 // ErrPositionOtherServer is the sentinel for CodePositionOtherServer.

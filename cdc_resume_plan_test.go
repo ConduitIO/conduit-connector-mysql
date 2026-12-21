@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-mysql/common"
@@ -150,5 +151,58 @@ func TestTablesFingerprint(t *testing.T) {
 	// Length prefixes keep a name boundary from being moved.
 	if tablesFingerprint([]string{"1:a"}) == tablesFingerprint([]string{"1", "a"}) {
 		t.Fatal("ambiguous encoding")
+	}
+}
+
+// TestPlanResume_KeyChangeDelete: the position of the delete of a key change of
+// row N says Index N-1 and KeyChangeDelete (#282). This build skips rows up to
+// N-1 and drops the delete of row N. A build that does not know the field
+// (every release up to v0.7.1) reads the same JSON without it, skips the same
+// rows and delivers row N again in full: the delete twice, never a gap.
+func TestPlanResume_KeyChangeDelete(t *testing.T) {
+	ptr := func(p common.ReplicationEventPosition) *common.ReplicationEventPosition { return &p }
+	for _, index := range []int{-1, 0, 5} {
+		start := common.CdcPosition{
+			ReplicationEventPosition: common.ReplicationEventPosition{Name: "binlog.000003", Pos: 900},
+			Index:                    index,
+			KeyChangeDelete:          true,
+			PrevPosition:             ptr(common.ReplicationEventPosition{Name: "binlog.000003", Pos: 700}),
+			ReplayFrom:               ptr(common.ReplicationEventPosition{Name: "binlog.000003", Pos: 650}),
+		}
+		got := planResume(start, "")
+		if got.skipRows != index+1 || !got.dropKeyChangeDelete || got.target == nil {
+			t.Fatalf("index %d: plan %+v, want skipRows %d and the delete dropped", index, got, index+1)
+		}
+
+		// What an older build reads: the field is unknown to it.
+		raw := start.ToSDKPosition()
+		var obj map[string]json.RawMessage
+		var cdc map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["cdc_position"], &cdc); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cdc["key_change_delete"]; !ok {
+			t.Fatalf("index %d: key_change_delete not written: %s", index, raw)
+		}
+		delete(cdc, "key_change_delete")
+		var err error
+		if obj["cdc_position"], err = json.Marshal(cdc); err != nil {
+			t.Fatal(err)
+		}
+		stripped, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := common.ParseSDKPosition(stripped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := planResume(*parsed.CdcPosition, "")
+		if old.skipRows != index+1 || old.dropKeyChangeDelete {
+			t.Fatalf("index %d: older reader plan %+v, want skipRows %d and row %d delivered in full", index, old, index+1, index+1)
+		}
 	}
 }
