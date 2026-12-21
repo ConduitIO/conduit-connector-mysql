@@ -450,3 +450,34 @@ func TestPosition_DowngradeToV060RefusesSnapshotPosition(t *testing.T) {
 	is.NoErr(json.Unmarshal(cdc, &env))
 	is.True(env.Version <= v060MaxPositionVersion)
 }
+
+// TestParseSDKPosition_RejectsRowIndexBelowKeyChange: -1 is written only on the
+// delete of a key change (#282); anything lower, or -1 without the mark, would
+// make a restart skip a negative number of rows, and is refused.
+func TestParseSDKPosition_RejectsRowIndexBelowKeyChange(t *testing.T) {
+	for _, tc := range []struct {
+		pos  CdcPosition
+		want bool // accepted
+	}{
+		{CdcPosition{Index: -1, KeyChangeDelete: true}, true},
+		{CdcPosition{Index: 0, KeyChangeDelete: true}, true},
+		{CdcPosition{Index: 3}, true},
+		{CdcPosition{Index: -1}, false},
+		{CdcPosition{Index: -2, KeyChangeDelete: true}, false},
+		{CdcPosition{Index: -7}, false},
+	} {
+		tc.pos.ReplicationEventPosition = ReplicationEventPosition{Name: "binlog.000001", Pos: 900}
+		_, err := ParseSDKPosition(tc.pos.ToSDKPosition())
+		if got := err == nil; got != tc.want {
+			t.Errorf("idx %d key_change_delete %v: accepted %v, want %v (err %v)", tc.pos.Index, tc.pos.KeyChangeDelete, got, tc.want, err)
+		}
+		snap := SnapshotPosition{CDCStart: &tc.pos}
+		raw, err := snap.ToSDKPosition()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseSDKPosition(raw); (err == nil) != tc.want {
+			t.Errorf("cdc_start idx %d key_change_delete %v: accepted %v, want %v", tc.pos.Index, tc.pos.KeyChangeDelete, err == nil, tc.want)
+		}
+	}
+}

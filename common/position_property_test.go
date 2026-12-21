@@ -172,7 +172,13 @@ func genBinlogPos(t *rapid.T, label string) ReplicationEventPosition {
 func genCdcPosition(t *rapid.T) CdcPosition {
 	p := CdcPosition{
 		ReplicationEventPosition: genBinlogPos(t, "event"),
-		Index:                    rapid.IntRange(0, 1<<20).Draw(t, "index"),
+		// -1 and KeyChangeDelete: the delete of a key change of an event's
+		// first row (#282).
+		Index:           rapid.IntRange(-1, 1<<20).Draw(t, "index"),
+		KeyChangeDelete: rapid.Bool().Draw(t, "key change delete"),
+	}
+	if p.Index == -1 {
+		p.KeyChangeDelete = true // -1 is written only on a key-change delete
 	}
 	if rapid.Bool().Draw(t, "prev") {
 		prev := genBinlogPos(t, "prev")

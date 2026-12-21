@@ -164,7 +164,8 @@ Records produced by the MySQL source connector contain the following [opencdc re
 
 #### CDC Records
 
-*   **Operation**: Either `create`, `update` or `delete`.
+*   **Operation**: Either `create`, `update` or `delete`. An update that changes the key is two records; see
+    [Updates that change the key](#updates-that-change-the-key).
 *   **Key**:
     *   With Primary Key(s): `opencdc.StructuredData` using primary key columns and values (from the `After` state).
     *   Without Primary Key(s): `opencdc.RawData` string `"<binlog_file_name>_<log_position>"`.
@@ -176,6 +177,39 @@ Records produced by the MySQL source connector contain the following [opencdc re
     *   `pos`: (uint32) Position within the binlog file.
     *   `prev`: (object, optional) Position of the preceding event, containing `name` (string) and `pos` (uint32). Omitted if not applicable.
     *   `idx`: (int, optional) Row index within a potentially multi-row MySQL replication event. Omitted if zero or not applicable.
+        -1 on the delete of a key change of the event's first row. A position with `idx` below -1, or -1 without
+        `key_change_delete`, is refused as invalid.
+    *   `key_change_delete`: (bool, optional) Set on the delete record of an update that changed the key. That
+        record's `idx` is one less than the row's, so a restart from it delivers the row's create.
+
+#### Updates that change the key
+
+An update that changes the value of a key column (a primary key column, or the table's
+`tableConfig.<table>.sortingColumn`) is delivered as two records: a **delete** of the old key, with the old row as
+`Before`, then a **create** of the new key, with the new row as `After`. A destination that upserts and deletes by
+key, such as this connector's destination, removes the row under the old key and writes the new one. Before this,
+such an update was one `update` record keyed by the new key, and the row under the old key stayed at the
+destination (#282). An update that keeps the key is still one `update` record.
+
+The key values are compared as the binlog carries them, so a change that the column's collation calls equal (`'a'`
+to `'A'` under a case-insensitive collation) is also delivered as a delete and a create. Both records come from
+one binlog row and have distinct positions; a restart after only the delete was acknowledged delivers the create.
+If the table no longer has a column of the key the source resolved when it opened (it was dropped or renamed while
+the source ran), the source stops with `mysql.cdc.key_column_missing`; restart the pipeline so it reads the key
+again, and check that the destination's key matches the new one.
+
+**Consumers that branch on the operation** (anything that treats an `update` differently from a `delete` followed by
+a `create`, such as a destination with triggers on update or a processor that counts updates) now see a key change
+as a delete and a create.
+
+If the pipeline stops right after the delete of a key change and the table's primary key (or its
+`tableConfig.<table>.sortingColumn`) is changed before it restarts, the restart cannot match the saved position to
+the row under the new key and stops with `mysql.cdc.key_change_resume_mismatch`. Reset the position to continue
+(see [Recovery](#recovery)). Change a captured table's key only while the pipeline runs.
+
+The position format is unchanged for older readers: a release before this change that resumes from a position saved
+on such a delete ignores `key_change_delete` and delivers the row again from its start (as one `update` record, as
+it always did). Nothing is skipped.
 
 ## Destination
 
@@ -426,6 +460,13 @@ Two more CDC halts are resolved by resetting the position, so the recovery below
   values are mapped onto the new column.** `binlog_row_metadata=FULL` (MySQL 8.0.1+, MariaDB 10.5+; the default
   is `MINIMAL`) closes that for events written after it is set, at the cost of a larger binlog. Stop the
   pipeline before changing a captured table's columns, or set it.
+- `mysql.cdc.key_column_missing` (config path `tableConfig.<table>.sortingColumn`): a binlog event's table has no
+  column of the key the source resolved when it opened; see [Updates that change the key](#updates-that-change-the-key).
+  Restart the pipeline. Rows the destination wrote under the old key are not removed by the source.
+- `mysql.cdc.key_change_resume_mismatch` (config path `position`): on a restart from the position of the delete of a
+  key change, the row is not a key change under the table's current key columns, or the event does not have it. The
+  usual cause is a primary key or `sortingColumn` changed while the pipeline was stopped; see
+  [Updates that change the key](#updates-that-change-the-key). Reset the position to continue.
 - `mysql.cdc.resume_event_not_found`: on a restart, the binlog event the saved position names was not where
   the position says. This should not happen; report it with the logged position, and reset the position to
   continue.

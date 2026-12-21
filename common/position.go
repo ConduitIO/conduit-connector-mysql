@@ -181,6 +181,15 @@ func ParseSDKPosition(p opencdc.Position) (Position, error) {
 		)
 	}
 
+	// A row index below -1, or -1 on anything but the delete of a key change
+	// (CdcPosition.KeyChangeDelete), is no position this connector writes: a
+	// restart from it would skip a negative number of rows.
+	for _, cdc := range []*CdcPosition{pos.CdcPosition, snapshotCDCStart(pos.SnapshotPosition)} {
+		if cdc != nil && (cdc.Index < -1 || (cdc.Index == -1 && !cdc.KeyChangeDelete)) {
+			return pos, fmt.Errorf("invalid position: row index %d (key_change_delete %v)", cdc.Index, cdc.KeyChangeDelete)
+		}
+	}
+
 	// A strict position carries its stamp, and only a strict position does. A
 	// stamp with a value this build does not know, or version 4 without a stamp,
 	// is refused rather than read as legacy.
@@ -193,6 +202,13 @@ func ParseSDKPosition(p opencdc.Position) (Position, error) {
 	}
 
 	return pos, nil
+}
+
+func snapshotCDCStart(p *SnapshotPosition) *CdcPosition {
+	if p == nil {
+		return nil
+	}
+	return p.CDCStart
 }
 
 // SnapshotPositions represents the current snapshot status of every table
@@ -248,8 +264,28 @@ type ReplicationEventPosition struct {
 type CdcPosition struct {
 	ReplicationEventPosition
 
-	// Index represents the row index in the mysql replication event.
+	// Index represents the row index in the mysql replication event: a restart
+	// skips the rows of the event up to and including Index. It is -1 on the
+	// delete of a key change of the event's first row; see KeyChangeDelete.
 	Index int `json:"idx,omitempty"`
+
+	// KeyChangeDelete marks the position of the delete record that an update
+	// which changed the row's key is split into (#282): a delete of the old key,
+	// then a create of the new one. The two records come from one row of the
+	// event, row Index+1, and the delete's position says what is true when only
+	// it was delivered: the rows up to Index are, row Index+1 is not. The
+	// create's position is row Index+1's own (Index one higher, no mark).
+	//
+	// The mark makes the delete's position distinct from the record before it
+	// (the engine refuses two records with one position) and orders it between
+	// them. A restart from it skips the rows up to Index, then drops the delete
+	// of row Index+1, which was delivered, and delivers the create.
+	//
+	// Additive, like TableCoverage: the position version is not bumped. A build
+	// that does not know the field reads the position as "rows up to Index
+	// delivered", which is true, and delivers row Index+1 again from its start:
+	// the delete a second time, then the create. Nothing is skipped (invariant 3).
+	KeyChangeDelete bool `json:"key_change_delete,omitempty"`
 
 	// PrevPosition represents position of the mysql replication
 	// event just before the current one.

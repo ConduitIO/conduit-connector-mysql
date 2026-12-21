@@ -23,6 +23,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -521,7 +522,11 @@ type cdcEventHandler struct {
 	target           *common.ReplicationEventPosition
 	targetCompressed *common.CompressedEventRef
 	skipRows         int
-	prevPosition     common.ReplicationEventPosition
+	// dropKeyChangeDelete: the saved position is the delete of a key change
+	// (common.CdcPosition.KeyChangeDelete), so the first row delivered after
+	// the skipped ones is that key change, and its delete was delivered.
+	dropKeyChangeDelete bool
+	prevPosition        common.ReplicationEventPosition
 }
 
 func newCdcEventHandler(
@@ -546,6 +551,8 @@ func newCdcEventHandler(
 		targetCompressed: plan.targetCompressed,
 		skipRows:         plan.skipRows,
 		prevPosition:     plan.prev,
+
+		dropKeyChangeDelete: plan.dropKeyChangeDelete,
 	}
 	h.logCtx = ctx
 	h.onRowsChange = func(e rowEvent) ([]opencdc.Record, error) { return h.onRows(ctx, e) }
@@ -601,6 +608,9 @@ func (h *cdcEventHandler) createMetadata(
 		for _, keyCol := range keyCols {
 			keyColType, found := findKeyColType(payloadAvroCols, keyCol)
 			if !found {
+				// onRows stopped before this with CodeCDCKeyColumnMissing
+				// (checkKeyColumns); this is the backstop, so a missing column
+				// never reaches createKeySchema.
 				return nil, fmt.Errorf("failed to find key schema column type for table %s", tableName)
 			}
 			keyAvroCols = append(keyAvroCols, keyColType)
@@ -655,6 +665,7 @@ func (h *cdcEventHandler) buildRecords(
 	replayFrom common.ReplicationEventPosition,
 	compressed *common.CompressedEventRef,
 	firstIndex int,
+	dropKeyChangeDelete bool,
 ) ([]opencdc.Record, error) {
 	keySchema := newSchemaMapper(h.types)
 	payloadSchema := newSchemaMapper(h.types)
@@ -685,23 +696,27 @@ func (h *cdcEventHandler) buildRecords(
 			}
 		}
 
-		pos := common.CdcPosition{
-			ReplicationEventPosition: common.ReplicationEventPosition{
-				Name: h.canal.SyncedPosition().Name,
-				Pos:  e.Header.LogPos,
-			},
-			PrevPosition: &prevPos,
-			ReplayFrom:   &replayFrom,
-			Compressed:   compressed,
-			// Invariant 2: the row's index in the whole event, so positions
-			// keep increasing across a resume in the middle of the event and a
-			// second resume skips exactly the rows already delivered.
-			Index:         firstIndex + i,
-			TableCoverage: h.coverage,
-			ServerUUID:    h.serverUUID,
-			GTIDSet:       h.gtid,
-			Anchor:        h.anchorOf(e),
-		}.ToSDKPositionStamped(h.types.cfg.stamp())
+		position := func(index int, keyChangeDelete bool) opencdc.Position {
+			return common.CdcPosition{
+				ReplicationEventPosition: common.ReplicationEventPosition{
+					Name: h.canal.SyncedPosition().Name,
+					Pos:  e.Header.LogPos,
+				},
+				PrevPosition: &prevPos,
+				ReplayFrom:   &replayFrom,
+				Compressed:   compressed,
+				// Invariant 2: the row's index in the whole event, so positions
+				// keep increasing across a resume in the middle of the event and a
+				// second resume skips exactly the rows already delivered.
+				Index:           index,
+				KeyChangeDelete: keyChangeDelete,
+				TableCoverage:   h.coverage,
+				ServerUUID:      h.serverUUID,
+				GTIDSet:         h.gtid,
+				Anchor:          h.anchorOf(e),
+			}.ToSDKPositionStamped(h.types.cfg.stamp())
+		}
+		index := firstIndex + i
 
 		// Every record owns its metadata. The SDK middleware writes schema
 		// subjects and versions into it per record, and its batching
@@ -710,6 +725,47 @@ func (h *cdcEventHandler) buildRecords(
 		// race (a fatal concurrent map access at worst).
 		recMeta := maps.Clone(metadata)
 
+		keyChange := false
+		if e.Action == canal.UpdateAction {
+			keyChange, err = h.splitKeyChange(e, row)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// Invariant 3: the saved position is the delete of a key change of this
+		// row, so the row must be one; its create is all that is left of it.
+		// guard: key-change-resume-row-is-key-change tests=^TestSource_CDC_KeyChange(DeleteOnPlainUpdate|ResumeAfterKeyRedefined)FailsClosed$
+		if i == 0 && dropKeyChangeDelete && !keyChange {
+			return nil, errKeyChangeResumeMismatch(e.Table.Schema, e.Table.Name, h.canal.SyncedPosition().Name, e.Header.LogPos, index,
+				fmt.Sprintf("that row does not change the key columns %v", h.tablePrimaryKeys[e.Table.Name]))
+		}
+
+		// Invariant 6: a key-changing update reaches the destination as a
+		// delete of the old key, then a create of the new one, never as an
+		// upsert of the new key alone (#282).
+		// guard: key-change-emits-delete-of-old-key tests=^TestSource_CDC_KeyChange(RemovesTheOldRow|CompositeKey|DuringSnapshot)$
+		if keyChange {
+			// Invariant 3: a restart from the delete's position skips the rows
+			// before this one; the delete was delivered, the create was not.
+			// guard: key-change-resume-skips-delivered-delete tests=^TestSource_CDC_KeyChangeResumeAfterTheDelete$
+			if i != 0 || !dropKeyChangeDelete {
+				oldKey, err := h.buildKey(ctx, e, payloadBefore, keySchema)
+				if err != nil {
+					return nil, err
+				}
+				// Invariant 3: the delete's position resumes before this row
+				// (index-1), so a restart after only the delete was acked
+				// delivers the create; KeyChangeDelete keeps it distinct from
+				// the position of the record before it.
+				// guard: key-change-delete-resumes-before-row tests=^TestSource_CDC_KeyChangeResumeAfterTheDelete$
+				delPos := position(index-1, true)
+				records = append(records, sdk.Util.Source.NewRecordDelete(delPos, recMeta, oldKey, payloadBefore))
+			}
+			records = append(records, sdk.Util.Source.NewRecordCreate(position(index, false), maps.Clone(metadata), key, payloadAfter))
+			continue
+		}
+
+		pos := position(index, false)
 		var rec opencdc.Record
 		switch e.Action {
 		case canal.InsertAction:
@@ -724,6 +780,48 @@ func (h *cdcEventHandler) buildRecords(
 	}
 
 	return records, nil
+}
+
+// splitKeyChange reports whether an update changed the value of a column of
+// the table's key, in which case buildRecords splits it into a delete of the
+// old key and a create of the new one.
+//
+// A record's key is built from the row after the change, so one update record
+// for a key change tells a destination that upserts by key to write the new key
+// and nothing about the old one: the row under the old key stays at the
+// destination for ever (#282). Tables without a key get a key from the binlog
+// position, which no update changes.
+//
+// The values are compared as canal decoded them, with reflect.DeepEqual. It can
+// call two equal values different (a DECIMAL 1.50 and 1.5, or a change that the
+// column's collation calls equal, 'a' to 'A'), never two different values
+// equal. Splitting an update that kept the key is correct, a delete and a
+// create of the same row; missing a key change leaves a stale row.
+// checkKeyColumns stops with CodeCDCKeyColumnMissing when the event's table
+// has no column of the key the source resolved at Open.
+func (h *cdcEventHandler) checkKeyColumns(e rowEvent) error {
+	for _, col := range h.tablePrimaryKeys[e.Table.Name] {
+		if e.Table.FindColumn(col) < 0 {
+			return errCDCKeyColumnMissing(e.Table.Schema, e.Table.Name, col, h.canal.SyncedPosition().Name, e.Header.LogPos)
+		}
+	}
+	return nil
+}
+
+func (h *cdcEventHandler) splitKeyChange(e rowEvent, row replicationEventRow) (bool, error) {
+	for _, col := range h.tablePrimaryKeys[e.Table.Name] {
+		idx := e.Table.FindColumn(col)
+		// checkKeyColumns stopped before this on a key column the table does
+		// not have, and buildPayload on a row image of another length; this is
+		// the same stop, kept here so the comparison never reads past a row.
+		if idx < 0 || idx >= len(row.before) || idx >= len(row.after) {
+			return false, errCDCKeyColumnMissing(e.Table.Schema, e.Table.Name, col, h.canal.SyncedPosition().Name, e.Header.LogPos)
+		}
+		if !reflect.DeepEqual(row.before[idx], row.after[idx]) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func findKeyColType(avroCols []*avroNamedType, keyCol string) (*avroNamedType, bool) {
@@ -800,6 +898,11 @@ type resumePlan struct {
 	// targetCompressed.Ordinal-th rows event without an offset after from.
 	targetCompressed *common.CompressedEventRef
 	skipRows         int
+	// dropKeyChangeDelete: the saved position is the delete of a key change
+	// (common.CdcPosition.KeyChangeDelete). The row after the skipped ones is
+	// that key change; its delete was delivered and is dropped, its create is
+	// delivered.
+	dropKeyChangeDelete bool
 	// prev seeds PrevPosition for the first event handled.
 	prev common.ReplicationEventPosition
 	// note is logged when the plan reads or delivers more than it has to.
@@ -844,13 +947,17 @@ func planResume(start common.CdcPosition, tables string) resumePlan {
 	// this change, inside a compressed transaction; it is no place to start.
 	if replay := start.ReplayFrom; replay != nil && replay.Pos >= binlogFirstEventPos {
 		if own.Pos != 0 {
-			return resumePlan{from: *replay, target: &target, skipRows: start.Index + 1, prev: *start.PrevPosition}
+			return resumePlan{
+				from: *replay, target: &target, skipRows: start.Index + 1, prev: *start.PrevPosition,
+				dropKeyChangeDelete: start.KeyChangeDelete,
+			}
 		}
 		if ref := start.Compressed; ref != nil && ref.Ordinal > 0 && ref.Tables == tables {
 			compressed := *ref
 			return resumePlan{
 				from: *replay, target: &target, targetCompressed: &compressed,
 				skipRows: start.Index + 1, prev: *start.PrevPosition,
+				dropKeyChangeDelete: start.KeyChangeDelete,
 			}
 		}
 		return resumePlan{
@@ -902,6 +1009,7 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 		compressed = &common.CompressedEventRef{Ordinal: h.compressedSeen, Tables: h.tables}
 	}
 	firstIndex := 0
+	dropKeyChangeDelete := false
 
 	// Invariant 3: drop exactly what was delivered before the saved position.
 	switch {
@@ -925,7 +1033,8 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 			return nil, err
 		}
 		firstIndex = h.skipRows
-		h.target, h.targetCompressed = nil, nil
+		dropKeyChangeDelete = h.dropKeyChangeDelete
+		h.target, h.targetCompressed, h.dropKeyChangeDelete = nil, nil, false
 	case h.target != nil && inCompressed:
 		// An event without an offset seen while the saved event (which has
 		// one) is still ahead lies before it. h.passedTarget ends this once a
@@ -943,11 +1052,12 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 				return nil, err
 			}
 			firstIndex = h.skipRows
-			h.target = nil
+			dropKeyChangeDelete = h.dropKeyChangeDelete
+			h.target, h.dropKeyChangeDelete = nil, false
 		default:
 			// The saved event did not come (its table is no longer
 			// captured, for example): everything from here is new.
-			h.target = nil
+			h.target, h.dropKeyChangeDelete = nil, false
 		}
 	}
 
@@ -962,7 +1072,23 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 		}
 	}
 
-	rows, err := h.buildRecords(ctx, e, h.prevPosition, h.replayPoint, compressed, firstIndex)
+	// Invariant 3: the saved position is the delete of a key change of the row
+	// after the skipped ones; an event without that row is not the binlog the
+	// position was written on. Delivering from here would guess.
+	// guard: key-change-resume-row-exists tests=^TestSource_CDC_KeyChangeDeletePastEventFailsClosed$
+	if dropKeyChangeDelete && len(e.Rows) == 0 {
+		return nil, errKeyChangeResumeMismatch(e.Table.Schema, e.Table.Name, event.Name, event.Pos, firstIndex,
+			fmt.Sprintf("the event has only %d rows", firstIndex))
+	}
+
+	// Invariant 6: without every key column neither the record's key nor
+	// whether an update changed it (splitKeyChange) can be known; stop.
+	// guard: cdc-key-column-present tests=^TestSource_CDC_KeyColumnDroppedFailsClosed$
+	if err := h.checkKeyColumns(e); err != nil {
+		return nil, err
+	}
+
+	rows, err := h.buildRecords(ctx, e, h.prevPosition, h.replayPoint, compressed, firstIndex, dropKeyChangeDelete)
 
 	h.prevPosition = event
 
@@ -998,7 +1124,7 @@ func (h *cdcEventHandler) passedTarget(at common.ReplicationEventPosition) error
 				"reached %s:%d before it", h.targetCompressed.Ordinal, h.replayPoint.Name, h.replayPoint.Pos, at.Name, at.Pos,
 		)
 	case h.target != nil && at.Compare(*h.target) > 0:
-		h.target = nil
+		h.target, h.dropKeyChangeDelete = nil, false
 	}
 	return nil
 }

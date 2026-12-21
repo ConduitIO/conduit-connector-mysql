@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +79,16 @@ const maxBaseDefects = 2
 type step struct {
 	base bool  // the released build; otherwise this one
 	id   int64 // park right after storing the position of row id
+	// park overrides the park point, for example "store_del:11" (right after
+	// storing the position of the delete of key 11).
+	park string
+}
+
+func (s step) parkPoint() string {
+	if s.park != "" {
+		return s.park
+	}
+	return "store_id:" + strconv.FormatInt(s.id, 10)
 }
 
 // TestSIGKILL_UpgradeDowngrade runs the released source and this one, as real
@@ -86,7 +97,17 @@ type step struct {
 // land after any row). A final run of this build must deliver every row.
 //
 // Workload: row 1 is read by change capture, then rows 2-9 in one statement
-// (one rows event), row 10 alone, rows 11-13 in one statement.
+// (one rows event), row 10 alone, rows 11-13 in one statement, then one
+// statement that changes the key of rows 11-13 to 111-113 (one rows event).
+// This build delivers that as a delete of the old key and a create of the new
+// one per row (#282); the release as one update keyed by the new key.
+//
+// The key-change sequences cross the release boundary at the new positions:
+// the release resumed from this build's position of a delete (idx -1 for the
+// event's first row, 0 for its second) must deliver the row again in full, as
+// its update, and this build resumed from the release's update of row 12 must
+// deliver the delete and create of row 13. Their exact record sequences are
+// known, so they are checked exactly.
 //
 // Checked for every sequence: no gap (invariant 3) and no row that was never
 // written. For an upgrade from positions the release wrote with a single
@@ -112,25 +133,8 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	type sequence struct {
-		name  string
-		run0  bool // the run that stores row 1's position is the release
-		steps []step
-		exact bool
-	}
-	var seqs []sequence
-	for _, a := range []int64{2, 5, 9, 10, 12} {
-		seqs = append(seqs, sequence{fmt.Sprintf("upgrade/release-at-%d", a), true, []step{{true, a}}, true})
-	}
-	for _, ab := range [][2]int64{{3, 6}, {4, 9}, {5, 11}} {
-		a, b := ab[0], ab[1]
-		seqs = append(seqs,
-			sequence{fmt.Sprintf("upgrade-after-release-resumed/%d-%d", a, b), true, []step{{true, a}, {true, b}}, false},
-			sequence{fmt.Sprintf("downgrade/this-%d-release-%d", a, b), false, []step{{false, a}, {true, b}}, false},
-		)
-	}
-
 	const total = 13
+	seqs, thisOnly := upgradeSequences(total)
 	exact, fellBack, baseDefects := 0, 0, 0
 	for i, s := range seqs {
 		t.Run(s.name, func(t *testing.T) {
@@ -190,15 +194,23 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 			h.insertRange(2, 9)
 			h.insertRange(10, 10)
 			h.insertRange(11, 13)
+			h.exec("UPDATE " + h.table + " SET id = id + 100 WHERE id BETWEEN 11 AND 13")
 
 			for _, st := range s.steps {
-				c := h.startBinary(binFor(st.base), "store_id:"+strconv.FormatInt(st.id, 10))
+				c := h.startBinary(binFor(st.base), st.parkPoint())
 				wait(c, parkedFile, "park", st.base)
 				h.kill(c)
 			}
 
+			want := s.want
+			if want == nil {
+				want = thisOnly
+			}
 			c = h.start("")
-			h.waitLedgerHas(c, total)
+			// The ledger can already hold every id (a release delivered the key
+			// change): wait until the run is open, so SIGTERM reaches its handler.
+			h.waitOpened(c)
+			h.waitLedgerHolds(c, want)
 			if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
@@ -219,22 +231,26 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 						fmt.Printf("::warning::%s: the base went back to the snapshot after CDC (#158); exact checks skipped\n", t.Name())
 					}
 				} else {
-					verify(t, h.dir, h.table, total)
+					verify(t, h.dir, h.table, want)
 					return
 				}
 			}
+			// Only ids: the key change is an update from the release and a
+			// delete plus a create from this build, depending on who read it.
 			dups := 0
 			seen := map[int64]int{}
 			for _, e := range h.ledger() {
 				seen[e.ID]++
 			}
-			for id := int64(1); id <= total; id++ {
-				if seen[id] == 0 {
-					t.Errorf("row %d was never delivered (invariant 3)", id)
+			written := map[int64]bool{}
+			for _, r := range want {
+				written[r.id] = true
+				if seen[r.id] == 0 {
+					t.Errorf("row %d was never delivered (invariant 3)", r.id)
 				}
 			}
 			for id, n := range seen {
-				if id < 1 || id > total {
+				if !written[id] {
 					t.Errorf("row %d was delivered but never written", id)
 				}
 				dups += n - 1
@@ -251,6 +267,67 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 		t.Errorf("all %d exact sequences fell back to the gap check, because the base goes back to the snapshot after CDC "+
 			"(#158): nothing here would catch a source that skips rows on resume. Use a base that has the #158 fix (f86aea9)", exact)
 	}
+}
+
+// upgradeSequence is one sequence of TestSIGKILL_UpgradeDowngrade.
+type upgradeSequence struct {
+	name  string
+	run0  bool // the run that stores row 1's position is the release
+	steps []step
+	exact bool
+	// want is every record, in order, for an exact sequence; nil means what
+	// this build alone delivers.
+	want []rec
+}
+
+// upgradeSequences returns the sequences of TestSIGKILL_UpgradeDowngrade over
+// rows 1-total, and the records this build alone delivers for its workload.
+func upgradeSequences(total int64) ([]upgradeSequence, []rec) {
+	inserts := createsOf(1, total, "create")
+	// What this build delivers for the key change of rows 11-13.
+	thisKeyChange := []rec{{11, "delete"}, {111, "create"}, {12, "delete"}, {112, "create"}, {13, "delete"}, {113, "create"}}
+	thisOnly := append(slices.Clone(inserts), thisKeyChange...)
+
+	var seqs []upgradeSequence
+	for _, a := range []int64{2, 5, 9, 10, 12} {
+		seqs = append(seqs, upgradeSequence{fmt.Sprintf("upgrade/release-at-%d", a), true, []step{{base: true, id: a}}, true, nil})
+	}
+	for _, ab := range [][2]int64{{3, 6}, {4, 9}, {5, 11}} {
+		a, b := ab[0], ab[1]
+		seqs = append(
+			seqs,
+			upgradeSequence{fmt.Sprintf("upgrade-after-release-resumed/%d-%d", a, b), true, []step{{base: true, id: a}, {base: true, id: b}}, false, nil},
+			upgradeSequence{fmt.Sprintf("downgrade/this-%d-release-%d", a, b), false, []step{{id: a}, {base: true, id: b}}, false, nil},
+		)
+	}
+	seqs = append(
+		seqs,
+		// The release delivers rows 11 and 12 of the key change as updates and
+		// stops; this build resumes at row 13: its delete, then its create.
+		upgradeSequence{
+			"upgrade/release-at-key-change-112", true,
+			[]step{{base: true, id: 112}},
+			true,
+			append(slices.Clone(inserts), rec{111, "update"}, rec{112, "update"}, rec{13, "delete"}, rec{113, "create"}),
+		},
+		// This build stops right after the delete of row 11 (idx -1); the
+		// release delivers that row again in full, as an update, then the rest.
+		upgradeSequence{
+			"downgrade/this-at-delete-11-release-113", false,
+			[]step{{park: "store_del:11"}, {base: true, id: 113}},
+			true,
+			append(slices.Clone(inserts), rec{11, "delete"}, rec{111, "update"}, rec{112, "update"}, rec{113, "update"}),
+		},
+		// This build stops right after the delete of row 12 (idx 0, the event's
+		// second row); the release skips row 11 and delivers row 12 again.
+		upgradeSequence{
+			"downgrade/this-at-delete-12-release-113", false,
+			[]step{{park: "store_del:12"}, {base: true, id: 113}},
+			true,
+			append(slices.Clone(inserts), rec{11, "delete"}, rec{111, "create"}, rec{12, "delete"}, rec{112, "update"}, rec{113, "update"}),
+		},
+	)
+	return seqs, thisOnly
 }
 
 // releaseResnapshotted reports whether a run of the release stored a snapshot
