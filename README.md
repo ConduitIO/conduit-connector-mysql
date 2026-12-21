@@ -205,8 +205,7 @@ as a delete and a create.
 If the pipeline stops right after the delete of a key change and the table's primary key (or its
 `tableConfig.<table>.sortingColumn`) is changed before it restarts, the restart cannot match the saved position to
 the row under the new key and stops with `mysql.cdc.key_change_resume_mismatch`. Reset the position to continue
-(see [Recovery](#recovery)). Change a captured table's key only while the pipeline runs, or after it was stopped
-gracefully.
+(see [Recovery](#recovery)). Change a captured table's key only while the pipeline runs.
 
 The position format is unchanged for older readers: a release before this change that resumes from a position saved
 on such a delete ignores `key_change_delete` and delivers the row again from its start (as one `update` record, as
