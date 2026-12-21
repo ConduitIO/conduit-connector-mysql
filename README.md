@@ -628,7 +628,8 @@ pipelines:
           # Type: string
           # Required: no
           types.mode: ""
-          # Maximum delay before an incomplete batch is read from the source.
+          # Maximum delay before an incomplete batch is read from the source. 0
+          # returns what is already queued without waiting.
           # Type: duration
           # Required: no
           sdk.batch.delay: "1s"

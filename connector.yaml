@@ -489,7 +489,7 @@ specification:
     - RELOAD
     - REPLICATION CLIENT
     - REPLICATION SLAVE
-  version: v0.7.1
+  version: v0.7.2
   author: Meroxa, Inc.
   source:
     parameters:
@@ -567,7 +567,9 @@ specification:
         default: ""
         validations: []
       - name: sdk.batch.delay
-        description: Maximum delay before an incomplete batch is read from the source.
+        description: |-
+          Maximum delay before an incomplete batch is read from the source. 0
+          returns what is already queued without waiting.
         type: duration
         default: 1s
         validations: []
