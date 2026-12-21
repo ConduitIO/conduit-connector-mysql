@@ -607,11 +607,11 @@ func (h *cdcEventHandler) createMetadata(
 		keyAvroCols := make([]*avroNamedType, 0, len(keyCols))
 		for _, keyCol := range keyCols {
 			keyColType, found := findKeyColType(payloadAvroCols, keyCol)
-			// Invariant 6: without every key column neither the record's key nor
-			// whether an update changed it (splitKeyChange) can be known; stop.
-			// guard: cdc-key-column-present tests=^TestSource_CDC_KeyColumnDroppedFailsClosed$
 			if !found {
-				return nil, errCDCKeyColumnMissing(e.Table.Schema, tableName, keyCol, h.canal.SyncedPosition().Name, e.Header.LogPos)
+				// onRows stopped before this with CodeCDCKeyColumnMissing
+				// (checkKeyColumns); this is the backstop, so a missing column
+				// never reaches createKeySchema.
+				return nil, fmt.Errorf("failed to find key schema column type for table %s", tableName)
 			}
 			keyAvroCols = append(keyAvroCols, keyColType)
 		}
@@ -732,13 +732,12 @@ func (h *cdcEventHandler) buildRecords(
 				return nil, err
 			}
 		}
+		// Invariant 3: the saved position is the delete of a key change of this
+		// row, so the row must be one; its create is all that is left of it.
+		// guard: key-change-resume-row-is-key-change tests=^TestSource_CDC_KeyChange(DeleteOnPlainUpdate|ResumeAfterKeyRedefined)FailsClosed$
 		if i == 0 && dropKeyChangeDelete && !keyChange {
-			// The saved position is the delete of a key change of this row, and
-			// this row is not one: the position does not describe this binlog.
-			return nil, errResumeEventNotFound(
-				"the saved CDC position is the delete of a key-changing update at row %d of the binlog event ending at "+
-					"%s:%d, but that row is not one", index, h.canal.SyncedPosition().Name, e.Header.LogPos,
-			)
+			return nil, errKeyChangeResumeMismatch(e.Table.Schema, e.Table.Name, h.canal.SyncedPosition().Name, e.Header.LogPos, index,
+				fmt.Sprintf("that row does not change the key columns %v", h.tablePrimaryKeys[e.Table.Name]))
 		}
 
 		// Invariant 6: a key-changing update reaches the destination as a
@@ -798,11 +797,22 @@ func (h *cdcEventHandler) buildRecords(
 // column's collation calls equal, 'a' to 'A'), never two different values
 // equal. Splitting an update that kept the key is correct, a delete and a
 // create of the same row; missing a key change leaves a stale row.
+// checkKeyColumns stops with CodeCDCKeyColumnMissing when the event's table
+// has no column of the key the source resolved at Open.
+func (h *cdcEventHandler) checkKeyColumns(e rowEvent) error {
+	for _, col := range h.tablePrimaryKeys[e.Table.Name] {
+		if e.Table.FindColumn(col) < 0 {
+			return errCDCKeyColumnMissing(e.Table.Schema, e.Table.Name, col, h.canal.SyncedPosition().Name, e.Header.LogPos)
+		}
+	}
+	return nil
+}
+
 func (h *cdcEventHandler) splitKeyChange(e rowEvent, row replicationEventRow) (bool, error) {
 	for _, col := range h.tablePrimaryKeys[e.Table.Name] {
 		idx := e.Table.FindColumn(col)
-		// createMetadata stopped before this on a key column the table does not
-		// have, and buildPayload on a row image of another length; this is
+		// checkKeyColumns stopped before this on a key column the table does
+		// not have, and buildPayload on a row image of another length; this is
 		// the same stop, kept here so the comparison never reads past a row.
 		if idx < 0 || idx >= len(row.before) || idx >= len(row.after) {
 			return false, errCDCKeyColumnMissing(e.Table.Schema, e.Table.Name, col, h.canal.SyncedPosition().Name, e.Header.LogPos)
@@ -1062,13 +1072,20 @@ func (h *cdcEventHandler) onRows(ctx context.Context, e rowEvent) ([]opencdc.Rec
 		}
 	}
 
+	// Invariant 3: the saved position is the delete of a key change of the row
+	// after the skipped ones; an event without that row is not the binlog the
+	// position was written on. Delivering from here would guess.
+	// guard: key-change-resume-row-exists tests=^TestSource_CDC_KeyChangeDeletePastEventFailsClosed$
 	if dropKeyChangeDelete && len(e.Rows) == 0 {
-		// The saved position is the delete of a key change of the row after
-		// the skipped ones, and the event has no such row.
-		return nil, errResumeEventNotFound(
-			"the saved CDC position is the delete of a key-changing update at row %d of the binlog event ending at "+
-				"%s:%d, which has %d rows", firstIndex, event.Name, event.Pos, firstIndex,
-		)
+		return nil, errKeyChangeResumeMismatch(e.Table.Schema, e.Table.Name, event.Name, event.Pos, firstIndex,
+			fmt.Sprintf("the event has only %d rows", firstIndex))
+	}
+
+	// Invariant 6: without every key column neither the record's key nor
+	// whether an update changed it (splitKeyChange) can be known; stop.
+	// guard: cdc-key-column-present tests=^TestSource_CDC_KeyColumnDroppedFailsClosed$
+	if err := h.checkKeyColumns(e); err != nil {
+		return nil, err
 	}
 
 	rows, err := h.buildRecords(ctx, e, h.prevPosition, h.replayPoint, compressed, firstIndex, dropKeyChangeDelete)

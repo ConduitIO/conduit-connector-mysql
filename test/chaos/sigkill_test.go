@@ -242,6 +242,12 @@ func (h *harness) ledger() []entry {
 // waitLedgerHas waits until the ledger holds every id in [1, n].
 func (h *harness) waitLedgerHas(c *childProc, n int64) {
 	h.t.Helper()
+	h.waitLedgerHolds(c, createsOf(1, n, "create"))
+}
+
+// waitLedgerHolds waits until the ledger holds the id of every record in want.
+func (h *harness) waitLedgerHolds(c *childProc, want []rec) {
+	h.t.Helper()
 	deadline := time.Now().Add(120 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -253,9 +259,9 @@ func (h *harness) waitLedgerHas(c *childProc, n int64) {
 		for _, e := range h.ledger() {
 			seen[e.ID] = true
 		}
-		missing := int64(0)
-		for id := int64(1); id <= n; id++ {
-			if !seen[id] {
+		missing := 0
+		for _, r := range want {
+			if !seen[r.id] {
 				missing++
 			}
 		}
@@ -377,11 +383,61 @@ func TestSIGKILL_ResumeWithoutLossOrRedelivery(t *testing.T) {
 		t.Fatalf("final run did not stop within 30s of SIGTERM (invariant 7)\n%s", c.killLog())
 	}
 
-	verify(t, h.dir, h.table, total+20)
+	want := append(createsOf(1, snapshotRows, "snapshot"), createsOf(marker, total+20, "create")...)
+
+	// Key changes (#282): one statement changes the key of five rows (one rows
+	// event), each delivered as a delete of the old key and a create of the new
+	// one. Kills land right after the delete's position was stored: of the
+	// event's first row (idx -1) and of its third. Each restart must start at
+	// that row's create.
+	const kcFrom, kcTo, kcShift = marker + 501, marker + 505, 100000
+	h.exec(fmt.Sprintf("UPDATE %s SET id = id + %d WHERE id BETWEEN %d AND %d", h.table, kcShift, kcFrom, kcTo))
+	for id := int64(kcFrom); id <= kcTo; id++ {
+		want = append(want, rec{id, "delete"}, rec{id + kcShift, "create"})
+	}
+	h.batch = "1"
+	for _, id := range []int64{kcFrom, kcFrom + 2} {
+		c = h.start("store_del:" + strconv.FormatInt(id, 10))
+		h.waitParked(c)
+		h.kill(c)
+	}
+	h.batch = ""
+	c = h.start("")
+	h.waitLedgerHolds(c, want)
+	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-c.done:
+		if err != nil {
+			t.Fatalf("key-change run did not stop cleanly on SIGTERM: %v\n%s", err, c.log.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("key-change run did not stop within 30s of SIGTERM (invariant 7)\n%s", c.killLog())
+	}
+
+	verify(t, h.dir, h.table, want)
 }
 
-// verify checks the whole history in dir. See doc.go for the properties.
-func verify(t *testing.T, dir, table string, rows int64) {
+// rec is one record in the ledger: its key's id and its operation.
+type rec struct {
+	id int64
+	op string
+}
+
+// createsOf returns records of op for ids [from, to].
+func createsOf(from, to int64, op string) []rec {
+	var out []rec
+	for id := from; id <= to; id++ {
+		out = append(out, rec{id, op})
+	}
+	return out
+}
+
+// verify checks the whole history in dir against want, every record the
+// source must deliver, in the order it delivers them. See doc.go for the
+// properties.
+func verify(t *testing.T, dir, table string, want []rec) {
 	t.Helper()
 	ledger, err := readLog(filepath.Join(dir, ledgerFile))
 	if err != nil {
@@ -393,18 +449,26 @@ func verify(t *testing.T, dir, table string, rows int64) {
 	}
 
 	// No gap (invariant 3).
-	seen := map[int64]int{}
+	seen := map[rec]int{}
 	for _, e := range ledger {
-		seen[e.ID]++
+		seen[rec{e.ID, e.Op}]++
 	}
-	for id := int64(1); id <= rows; id++ {
-		if seen[id] == 0 {
-			t.Errorf("row %d was never delivered (invariant 3)", id)
+	next := map[rec]rec{}
+	for i, r := range want {
+		if seen[r] == 0 {
+			t.Errorf("row %d (%s) was never delivered (invariant 3)", r.id, r.op)
+		}
+		if i+1 < len(want) {
+			next[r] = want[i+1]
 		}
 	}
-	for id := range seen {
-		if id < 1 || id > rows {
-			t.Errorf("row %d was delivered but never written", id)
+	wanted := map[rec]bool{}
+	for _, r := range want {
+		wanted[r] = true
+	}
+	for r := range seen {
+		if !wanted[r] {
+			t.Errorf("row %d (%s) was delivered but never written", r.id, r.op)
 		}
 	}
 
@@ -412,10 +476,6 @@ func verify(t *testing.T, dir, table string, rows int64) {
 	lastStored := map[int]string{}
 	for _, p := range positions {
 		lastStored[p.Run] = p.Pos
-	}
-	type rec struct {
-		id int64
-		op string
 	}
 	stored := map[rec]bool{}
 	delivered := map[rec]int{}
@@ -452,28 +512,29 @@ func verify(t *testing.T, dir, table string, rows int64) {
 			}
 		}
 	}
-	t.Logf("%d ledger entries for %d rows; %d entries are records delivered more than once (appended or acked, position not stored)", len(ledger), rows, redelivered)
+	t.Logf("%d ledger entries for %d records; %d entries are records delivered more than once (appended or acked, position not stored)", len(ledger), len(want), redelivered)
 
 	// Exact start: each run's first record is the one right after the
 	// position it opened at (row 1 when it opened at none). The opened-at
 	// position is the one the child loaded, not the last one in the position
 	// log: the position file is written before the log, so a kill between the
-	// two leaves the log one position behind. Rows are inserted in ascending
-	// id order, and the snapshot reads by key, so "right after" is id+1. This
-	// catches a source that drops rows on resume: the gap check alone does not,
-	// because a later run can deliver a dropped row again.
+	// two leaves the log one position behind. "Right after" is the next record
+	// in want. This catches a source that drops rows on resume: the gap check
+	// alone does not, because a later run can deliver a dropped row again. For
+	// a key change it checks that a restart from the delete's position starts
+	// at its create.
 	opens, err := readLog(filepath.Join(dir, opensLogFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	idOfPos := map[string]int64{}
-	firstOfRun := map[int]int64{}
+	recOfPos := map[string]rec{}
+	firstOfRun := map[int]rec{}
 	for _, e := range ledger {
-		if _, ok := idOfPos[e.Pos]; !ok {
-			idOfPos[e.Pos] = e.ID
+		if _, ok := recOfPos[e.Pos]; !ok {
+			recOfPos[e.Pos] = rec{e.ID, e.Op}
 		}
 		if _, ok := firstOfRun[e.Run]; !ok {
-			firstOfRun[e.Run] = e.ID
+			firstOfRun[e.Run] = rec{e.ID, e.Op}
 		}
 	}
 	for _, o := range opens {
@@ -481,17 +542,21 @@ func verify(t *testing.T, dir, table string, rows int64) {
 		if !ok {
 			continue // delivered nothing
 		}
-		want := int64(1)
+		expect := want[0]
 		if o.Pos != "" {
-			id, ok := idOfPos[o.Pos]
+			r, ok := recOfPos[o.Pos]
 			if !ok {
 				t.Errorf("run %d opened at a position that no record in the ledger carries", o.Run)
 				continue
 			}
-			want = id + 1
+			if expect, ok = next[r]; !ok {
+				t.Errorf("run %d opened at the position of the last record (%d %s), and delivered %d (%s)", o.Run, r.id, r.op, first.id, first.op)
+				continue
+			}
 		}
-		if first != want {
-			t.Errorf("run %d started at row %d, want row %d, the one after the position it opened at", o.Run, first, want)
+		if first != expect {
+			t.Errorf("run %d started at row %d (%s), want row %d (%s), the one after the position it opened at",
+				o.Run, first.id, first.op, expect.id, expect.op)
 		}
 	}
 
@@ -508,8 +573,8 @@ func verify(t *testing.T, dir, table string, rows int64) {
 		case pos.CdcPosition != nil:
 			cp := pos.CdcPosition
 			if lastCDC != nil && cdcLess(cp, lastCDC) {
-				t.Errorf("position %d (run %d): CDC position %+v#%d is behind %+v#%d (invariant 2)",
-					i, p.Run, cdcOrderKey(cp), cp.Index, cdcOrderKey(lastCDC), lastCDC.Index)
+				t.Errorf("position %d (run %d): CDC position %+v#%d/%v is behind %+v#%d/%v (invariant 2)",
+					i, p.Run, cdcOrderKey(cp), cp.Index, cp.KeyChangeDelete, cdcOrderKey(lastCDC), lastCDC.Index, lastCDC.KeyChangeDelete)
 			}
 			lastCDC, inCDC = cp, true
 		case pos.SnapshotPosition != nil:
@@ -540,9 +605,11 @@ func verify(t *testing.T, dir, table string, rows int64) {
 // cdcLess orders CDC positions by where their row is in the binlog. A row
 // inside a compressed transaction has no offset of its own (Pos is 0); it is
 // placed at its transaction's start (ReplayFrom), then by its rows event's
-// number after that point (Compressed.Ordinal), then by Index. A rows event
-// with an offset never ends exactly at a transaction start, so the two kinds
-// never tie.
+// number after that point (Compressed.Ordinal), then by Index, then by
+// KeyChangeDelete. The delete a key-changing update of row N is split into
+// carries Index N-1 and the flag (#282): it comes after row N-1's own position
+// and before row N's create, {N-1} < {N-1, flag} < {N}. A rows event with an
+// offset never ends exactly at a transaction start, so the two kinds never tie.
 func cdcLess(a, b *common.CdcPosition) bool {
 	ka, kb := cdcOrderKey(a), cdcOrderKey(b)
 	if ka.name != kb.name {
@@ -554,7 +621,10 @@ func cdcLess(a, b *common.CdcPosition) bool {
 	if ka.ordinal != kb.ordinal {
 		return ka.ordinal < kb.ordinal
 	}
-	return a.Index < b.Index
+	if a.Index != b.Index {
+		return a.Index < b.Index
+	}
+	return !a.KeyChangeDelete && b.KeyChangeDelete
 }
 
 type cdcKey struct {

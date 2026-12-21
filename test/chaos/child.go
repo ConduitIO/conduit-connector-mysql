@@ -60,7 +60,9 @@ const (
 // "append:N" after the batch holding its Nth record is in the ledger, before
 // any of that batch is acked; "ack:N" right after its Nth ack, before the
 // position is stored; "store_id:X" right after storing the position of the
-// batch that holds row X. Counts are per child.
+// batch that holds row X; "store_del:X" right after storing the position of the
+// batch that holds a delete of key X (the first half of a key-changing update,
+// #282). Counts are per child.
 type parkPoint struct {
 	kind string
 	n    int64
@@ -79,7 +81,7 @@ func parsePark(s string) (parkPoint, error) {
 		return parkPoint{}, fmt.Errorf("bad park point %q: %w", s, err)
 	}
 	switch kind {
-	case "append", "ack", "store_id":
+	case "append", "ack", "store_id", "store_del":
 	default:
 		return parkPoint{}, fmt.Errorf("bad park point kind %q", kind)
 	}
@@ -197,6 +199,9 @@ func child() error {
 			}
 			entries[i] = entry{Run: run, ID: id, Op: r.Operation.String(), Pos: string(r.Position)}
 			if park.kind == "store_id" && id == park.n {
+				holds = true
+			}
+			if park.kind == "store_del" && id == park.n && r.Operation == opencdc.OperationDelete {
 				holds = true
 			}
 		}

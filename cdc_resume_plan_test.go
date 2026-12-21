@@ -196,8 +196,10 @@ func TestPlanResume_KeyChangeDelete(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		parsed, err := common.ParseSDKPosition(stripped)
-		if err != nil {
+		// v0.7.1's ParseSDKPosition is a plain json.Unmarshal with the version
+		// gate: it does not know the field and does not check the index.
+		var parsed common.Position
+		if err := json.Unmarshal(stripped, &parsed); err != nil {
 			t.Fatal(err)
 		}
 		old := planResume(*parsed.CdcPosition, "")

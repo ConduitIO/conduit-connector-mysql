@@ -181,6 +181,15 @@ func ParseSDKPosition(p opencdc.Position) (Position, error) {
 		)
 	}
 
+	// A row index below -1, or -1 on anything but the delete of a key change
+	// (CdcPosition.KeyChangeDelete), is no position this connector writes: a
+	// restart from it would skip a negative number of rows.
+	for _, cdc := range []*CdcPosition{pos.CdcPosition, snapshotCDCStart(pos.SnapshotPosition)} {
+		if cdc != nil && (cdc.Index < -1 || (cdc.Index == -1 && !cdc.KeyChangeDelete)) {
+			return pos, fmt.Errorf("invalid position: row index %d (key_change_delete %v)", cdc.Index, cdc.KeyChangeDelete)
+		}
+	}
+
 	// A strict position carries its stamp, and only a strict position does. A
 	// stamp with a value this build does not know, or version 4 without a stamp,
 	// is refused rather than read as legacy.
@@ -193,6 +202,13 @@ func ParseSDKPosition(p opencdc.Position) (Position, error) {
 	}
 
 	return pos, nil
+}
+
+func snapshotCDCStart(p *SnapshotPosition) *CdcPosition {
+	if p == nil {
+		return nil
+	}
+	return p.CDCStart
 }
 
 // SnapshotPositions represents the current snapshot status of every table

@@ -177,6 +177,9 @@ func genCdcPosition(t *rapid.T) CdcPosition {
 		Index:           rapid.IntRange(-1, 1<<20).Draw(t, "index"),
 		KeyChangeDelete: rapid.Bool().Draw(t, "key change delete"),
 	}
+	if p.Index == -1 {
+		p.KeyChangeDelete = true // -1 is written only on a key-change delete
+	}
 	if rapid.Bool().Draw(t, "prev") {
 		prev := genBinlogPos(t, "prev")
 		p.PrevPosition = &prev

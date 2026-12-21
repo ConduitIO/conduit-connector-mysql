@@ -32,12 +32,21 @@ func TestCDCLess(t *testing.T) {
 		p.Compressed = &common.CompressedEventRef{Ordinal: ordinal, Tables: "fp"}
 		return p
 	}
+	// The delete of a key change of row idx+1 (#282).
+	keyChangeDelete := func(p *common.CdcPosition) *common.CdcPosition {
+		p.KeyChangeDelete = true
+		return p
+	}
 	// Each position is strictly after the one before it.
 	ordered := []*common.CdcPosition{
 		at("binlog.000001", 900, 3),
-		at("binlog.000002", 500, 0),
-		at("binlog.000002", 500, 1),
-		compressed(700, 1, 0), // a compressed transaction starting after the event at 500
+		keyChangeDelete(at("binlog.000002", 500, -1)), // the delete of row 0's key change
+		at("binlog.000002", 500, 0),                   // row 0's create
+		keyChangeDelete(at("binlog.000002", 500, 0)),  // the delete of row 1's key change
+		at("binlog.000002", 500, 1),                   // row 1's create
+		compressed(700, 1, 0),                         // a compressed transaction starting after the event at 500
+		keyChangeDelete(compressed(700, 1, 0)),
+		compressed(700, 1, 1),
 		compressed(700, 1, 4),
 		compressed(700, 2, 0), // a later rows event of the same transaction
 		at("binlog.000002", 1200, 0),

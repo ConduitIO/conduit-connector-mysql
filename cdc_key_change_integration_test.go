@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-mysql/common"
 	testutils "github.com/conduitio-labs/conduit-connector-mysql/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
@@ -40,7 +41,10 @@ const (
 	keyChangeDst = "key_change_dst"
 )
 
-func createKeyChangeTables(ctx context.Context, is *is.I, db testutils.DB, keyDDL string) {
+// createKeyChangeTables creates the source and destination tables, with an
+// id BIGINT primary key and a val column.
+func createKeyChangeTables(ctx context.Context, is *is.I, db testutils.DB) {
+	const keyDDL = "id BIGINT NOT NULL PRIMARY KEY, val VARCHAR(20) NOT NULL"
 	is.Helper()
 	for _, table := range []string{keyChangeSrc, keyChangeDst} {
 		is.NoErr(db.WithContext(ctx).Exec("DROP TABLE IF EXISTS " + table).Error)
@@ -110,7 +114,7 @@ func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) {
 	is := is.New(t)
 	db := testutils.NewDB(t)
 
-	createKeyChangeTables(ctx, is, db, "id BIGINT NOT NULL PRIMARY KEY, val VARCHAR(20) NOT NULL")
+	createKeyChangeTables(ctx, is, db)
 	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
 	source := testSourceOpen(ctx, is, map[string]string{"tables": keyChangeSrc}, nil)
@@ -119,7 +123,8 @@ func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) {
 	snapshot := drainRecords(ctx, is, source)
 	is.Equal(len(snapshot), 3)
 
-	execAll(ctx, is, db,
+	execAll(
+		ctx, is, db,
 		// One row changes its key.
 		"UPDATE "+keyChangeSrc+" SET id = 10 WHERE id = 1",
 		// Two rows change their key in one statement: one binlog event, two rows.
@@ -165,7 +170,8 @@ func TestSource_CDC_KeyChangeCompositeKey(t *testing.T) {
 	db := testutils.NewDB(t)
 
 	for _, table := range []string{keyChangeSrc, keyChangeDst} {
-		execAll(ctx, is, db,
+		execAll(
+			ctx, is, db,
 			"DROP TABLE IF EXISTS "+table,
 			"CREATE TABLE "+table+" (id BIGINT NOT NULL, region VARCHAR(10) NOT NULL, val VARCHAR(20) NOT NULL, PRIMARY KEY (id, region))",
 		)
@@ -212,7 +218,7 @@ func TestSource_CDC_KeyChangeResumeAfterTheDelete(t *testing.T) {
 			is := is.New(t)
 			db := testutils.NewDB(t)
 
-			createKeyChangeTables(ctx, is, db, "id BIGINT NOT NULL PRIMARY KEY, val VARCHAR(20) NOT NULL")
+			createKeyChangeTables(ctx, is, db)
 			execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (2, 'b'), (3, 'c')")
 
 			cfg := map[string]string{"tables": keyChangeSrc}
@@ -260,7 +266,7 @@ func TestSource_CDC_KeyChangeDuringSnapshot(t *testing.T) {
 	is := is.New(t)
 	db := testutils.NewDB(t)
 
-	createKeyChangeTables(ctx, is, db, "id BIGINT NOT NULL PRIMARY KEY, val VARCHAR(20) NOT NULL")
+	createKeyChangeTables(ctx, is, db)
 	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
 	cfg := map[string]string{"tables": keyChangeSrc, "snapshot.fetchSize": "1"}
@@ -291,7 +297,8 @@ func TestSource_CDC_KeyColumnDroppedFailsClosed(t *testing.T) {
 	is := is.New(t)
 	db := testutils.NewDB(t)
 
-	execAll(ctx, is, db,
+	execAll(
+		ctx, is, db,
 		"DROP TABLE IF EXISTS "+keyChangeSrc,
 		"CREATE TABLE "+keyChangeSrc+" (id BIGINT NOT NULL, region VARCHAR(10) NOT NULL, val VARCHAR(20) NOT NULL, PRIMARY KEY (id, region))",
 		"INSERT INTO "+keyChangeSrc+" VALUES (1, 'eu', 'a'), (2, 'eu', 'b')",
@@ -301,23 +308,13 @@ func TestSource_CDC_KeyColumnDroppedFailsClosed(t *testing.T) {
 	t.Cleanup(func() { teardownForCleanup(source) })
 	_ = drainRecords(ctx, is, source)
 
-	execAll(ctx, is, db,
+	execAll(
+		ctx, is, db,
 		"ALTER TABLE "+keyChangeSrc+" DROP COLUMN region",
 		"UPDATE "+keyChangeSrc+" SET id = 10 WHERE id = 1",
 	)
 
-	deadline := time.Now().Add(15 * time.Second)
-	var readErr error
-	var got []opencdc.Record
-	for time.Now().Before(deadline) && readErr == nil {
-		readCtx, cancel := context.WithTimeout(ctx, time.Second)
-		recs, err := source.ReadN(readCtx, 10)
-		cancel()
-		got = append(got, recs...)
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "backoff retry") {
-			readErr = err
-		}
-	}
+	got, readErr := readKeyChangeSource(ctx, source)
 	t.Logf("records: %q, error: %v", describeAll(got), readErr)
 	is.Equal(len(got), 0)
 	// Checks guard cdc-key-column-present.
@@ -325,4 +322,129 @@ func TestSource_CDC_KeyColumnDroppedFailsClosed(t *testing.T) {
 	var coded *Error
 	is.True(errors.As(readErr, &coded))
 	is.Equal(coded.Code, CodeCDCKeyColumnMissing)
+}
+
+// readUntilError reads from source until it returns an error other than a
+// timeout or a backoff retry, or for 15 seconds.
+func readKeyChangeSource(ctx context.Context, source *Source) ([]opencdc.Record, error) {
+	deadline := time.Now().Add(15 * time.Second)
+	var got []opencdc.Record
+	for time.Now().Before(deadline) {
+		readCtx, cancel := context.WithTimeout(ctx, time.Second)
+		recs, err := source.ReadN(readCtx, 10)
+		cancel()
+		got = append(got, recs...)
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "backoff retry") {
+			return got, err
+		}
+	}
+	return got, nil
+}
+
+// rewritePosition returns pos with its CDC position changed by edit, in the
+// same envelope.
+func rewritePosition(is *is.I, pos opencdc.Position, edit func(*common.CdcPosition)) opencdc.Position {
+	is.Helper()
+	parsed := parseTestPosition(is, pos)
+	is.True(parsed.CdcPosition != nil)
+	edit(parsed.CdcPosition)
+	return parsed.CdcPosition.ToSDKPositionStamped(parsed.Types)
+}
+
+// requireKeyChangeResumeMismatch restarts the source at pos and requires it to
+// stop with CodeKeyChangeResumeMismatch before delivering anything.
+func requireKeyChangeResumeMismatch(ctx context.Context, t *testing.T, is *is.I, cfg map[string]string, pos opencdc.Position) {
+	t.Helper()
+	restarted := testSourceOpen(ctx, is, cfg, pos)
+	t.Cleanup(func() { teardownForCleanup(restarted) })
+	got, err := readKeyChangeSource(ctx, restarted)
+	t.Logf("after the restart: records %q, error: %v", describeAll(got), err)
+	is.Equal(len(got), 0)
+	var coded *Error
+	is.True(errors.As(err, &coded))
+	is.Equal(coded.Code, CodeKeyChangeResumeMismatch)
+}
+
+// TestSource_CDC_KeyChangeDeleteOnPlainUpdateFailsClosed: a position that says
+// "the delete of a key change of row 0" on an update that kept its key does not
+// describe the binlog. The source must stop, not deliver the row as a plain
+// update (its delete would be lost if the position were right).
+func TestSource_CDC_KeyChangeDeleteOnPlainUpdateFailsClosed(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+	db := testutils.NewDB(t)
+
+	createKeyChangeTables(ctx, is, db)
+	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (1, 'a')")
+
+	cfg := map[string]string{"tables": keyChangeSrc}
+	runCtx, cancel := context.WithCancel(ctx)
+	source := testSourceOpen(runCtx, is, cfg, nil)
+	_ = drainRecords(ctx, is, source)
+	execAll(ctx, is, db, "UPDATE "+keyChangeSrc+" SET val = 'b' WHERE id = 1")
+	cdc := drainRecords(ctx, is, source)
+	is.Equal(describeAll(cdc), []string{"update map[id:1]"})
+	killSource(cancel, source)
+
+	tampered := rewritePosition(is, cdc[0].Position, func(p *common.CdcPosition) {
+		p.Index, p.KeyChangeDelete = p.Index-1, true
+	})
+	t.Logf("tampered position: %s", tampered)
+	requireKeyChangeResumeMismatch(ctx, t, is, cfg, tampered)
+}
+
+// TestSource_CDC_KeyChangeDeletePastEventFailsClosed: a key-change delete
+// position whose row is past the end of its event does not describe the binlog.
+func TestSource_CDC_KeyChangeDeletePastEventFailsClosed(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+	db := testutils.NewDB(t)
+
+	createKeyChangeTables(ctx, is, db)
+	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (2, 'b'), (3, 'c')")
+
+	cfg := map[string]string{"tables": keyChangeSrc}
+	runCtx, cancel := context.WithCancel(ctx)
+	source := testSourceOpen(runCtx, is, cfg, nil)
+	_ = drainRecords(ctx, is, source)
+	execAll(ctx, is, db, "UPDATE "+keyChangeSrc+" SET id = id + 100 WHERE id IN (2, 3)")
+	// A later event, which a source that ignored the mismatch would deliver.
+	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (7, 'g')")
+	cdc := drainRecords(ctx, is, source)
+	is.Equal(len(cdc), 5)
+	killSource(cancel, source)
+
+	// The create of the event's last row (idx 1), marked as a delete: a
+	// restart would look for row 2 of a two-row event.
+	last := cdc[3]
+	is.Equal(describe(last), "create map[id:103]")
+	tampered := rewritePosition(is, last.Position, func(p *common.CdcPosition) { p.KeyChangeDelete = true })
+	t.Logf("tampered position: %s", tampered)
+	requireKeyChangeResumeMismatch(ctx, t, is, cfg, tampered)
+}
+
+// TestSource_CDC_KeyChangeResumeAfterKeyRedefinedFailsClosed: the pipeline
+// stops right after the delete of a key change, and the table's primary key is
+// redefined before it restarts. Under the new key the replayed row is not a key
+// change, so the source cannot tell what its delete position meant; it stops
+// with an error that names this cause, instead of blaming the binlog.
+func TestSource_CDC_KeyChangeResumeAfterKeyRedefinedFailsClosed(t *testing.T) {
+	ctx := testutils.TestContext(t)
+	is := is.New(t)
+	db := testutils.NewDB(t)
+
+	createKeyChangeTables(ctx, is, db)
+	execAll(ctx, is, db, "INSERT INTO "+keyChangeSrc+" (id, val) VALUES (1, 'a')")
+
+	cfg := map[string]string{"tables": keyChangeSrc}
+	runCtx, cancel := context.WithCancel(ctx)
+	source := testSourceOpen(runCtx, is, cfg, nil)
+	_ = drainRecords(ctx, is, source)
+	execAll(ctx, is, db, "UPDATE "+keyChangeSrc+" SET id = 10 WHERE id = 1")
+	cdc := drainRecords(ctx, is, source)
+	is.Equal(describeAll(cdc), []string{"delete map[id:1]", "create map[id:10]"})
+	killSource(cancel, source)
+
+	execAll(ctx, is, db, "ALTER TABLE "+keyChangeSrc+" DROP PRIMARY KEY, ADD PRIMARY KEY (val)")
+	requireKeyChangeResumeMismatch(ctx, t, is, cfg, cdc[0].Position)
 }

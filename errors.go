@@ -59,6 +59,13 @@ const (
 	// so it stops (#282).
 	CodeCDCKeyColumnMissing = "mysql.cdc.key_column_missing"
 
+	// CodeKeyChangeResumeMismatch: on a restart from the position of the delete
+	// a key-changing update was split into, the row after the skipped ones is
+	// not a key change (or is not there). The usual cause is a table whose
+	// primary key or sortingColumn changed while the pipeline was stopped: the
+	// row is then compared under other key columns. Nothing is delivered (#282).
+	CodeKeyChangeResumeMismatch = "mysql.cdc.key_change_resume_mismatch"
+
 	// CodeStreamLost: the binlog stream ended (a network drop, the server closed
 	// it) and the source stopped instead of reconnecting by itself. The restart
 	// verifies the server and resumes from the last acked position; nothing is
@@ -244,6 +251,23 @@ func errCDCKeyColumnMissing(schema, table, column, binlogFile string, endPos uin
 		"the binlog event for table %s.%s in %s (event end offset %d) has no column %q, which is part of the key the "+
 			"source uses for the table, so the record's key cannot be built and an update cannot be told to change it or not",
 		schema, table, binlogFile, endPos, column)
+}
+
+// ErrKeyChangeResumeMismatch is the sentinel for CodeKeyChangeResumeMismatch.
+var ErrKeyChangeResumeMismatch = errors.New("saved key-change position does not match its binlog row")
+
+// errKeyChangeResumeMismatch reports a restart from a key-change delete
+// position whose row is not a key change under the table's current key.
+func errKeyChangeResumeMismatch(schema, table, binlogFile string, endPos uint32, row int, why string) *Error {
+	return newError(ErrKeyChangeResumeMismatch, CodeKeyChangeResumeMismatch, "position",
+		"if the table's primary key or tableConfig.<table>.sortingColumn changed while the pipeline was stopped, the "+
+			"saved position was written under the old key and cannot be resumed under the new one: reset the pipeline's "+
+			"position, which snapshots every table again (expect duplicates; see the README on recovery). If the key did "+
+			"not change, this is a connector bug; please report it with the position from the log",
+		"the saved CDC position is the delete of a key-changing update at row %d of the binlog event for table %s.%s "+
+			"ending at %s:%d, but %s. Either the table's key columns changed since the position was written, or the "+
+			"position does not describe this binlog",
+		row, schema, table, binlogFile, endPos, why)
 }
 
 // ErrPositionOtherServer is the sentinel for CodePositionOtherServer.
