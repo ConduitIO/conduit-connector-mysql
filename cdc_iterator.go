@@ -438,12 +438,21 @@ func (c *cdcIterator) Teardown(ctx context.Context) error {
 		return ctx.Err()
 	case <-c.canalRunDoneC:
 		err := c.canalRunErr
-		if isSyncClosed(err) {
+		switch {
+		case isSyncClosed(err):
 			// Benign: canal.Close() interrupted RunFrom. Using error level might
 			// be too much.
 			sdk.Logger(ctx).Warn().Err(err).Msg("error found when closing mysql canal")
 			return nil
-		} else if err != nil {
+		case errors.Is(err, context.Canceled):
+			// The event handler runs on the Open ctx, which the SDK cancels
+			// at Teardown (SDK v0.18.4). An event that was being turned into
+			// records then fails with a context error and ends RunFrom. The
+			// stream is being stopped either way; the event is not acked and
+			// is read again after a restart.
+			sdk.Logger(ctx).Warn().Err(err).Msg("canal ended with a cancelled context while closing")
+			return nil
+		case err != nil:
 			return fmt.Errorf("failed to stop canal: %w", err)
 		}
 	}
