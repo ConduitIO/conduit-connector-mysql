@@ -281,7 +281,12 @@ func (s *snapshotIterator) Teardown(ctx context.Context) error {
 	}
 
 	s.t.Kill(ErrSnapshotIteratorDone)
-	if err := s.t.Err(); err != nil && !errors.Is(err, ErrSnapshotIteratorDone) {
+	// The workers run on a ctx derived from the Open ctx, which the SDK cancels
+	// at Teardown (SDK v0.18.4), so a worker that was still fetching ends with a
+	// context error. That is how a stopped snapshot ends, not a failure: the rows
+	// it had not handed on are not acked and are read again after a restart.
+	// Any other worker error is reported.
+	if err := s.t.Err(); err != nil && !errors.Is(err, ErrSnapshotIteratorDone) && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf(
 			"cannot teardown snapshot mode, fetchers exited unexpectedly: %w", err,
 		)

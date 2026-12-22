@@ -503,20 +503,26 @@ func (s *Source) logTypes(ctx context.Context, d typesDecision, pos common.Posit
 }
 
 func (s *Source) Teardown(ctx context.Context) error {
+	var errs []error
+
 	if s.iterator != nil {
 		if err := s.iterator.Teardown(ctx); err != nil {
-			//nolint:wrapcheck // error already wrapped in iterator
-			return err
+			errs = append(errs, err)
 		}
 	}
 
+	// The pool is closed whether or not the iterator's Teardown succeeded: the
+	// SDK calls Teardown once, and a connector Teardown that returns early
+	// leaves the connections open for the life of the process. Since SDK
+	// v0.18.4 cancels the Open ctx at Teardown, the iterators end with context
+	// errors and this path is taken more often.
 	if s.db != nil {
 		if err := s.db.Close(); err != nil {
-			return fmt.Errorf("failed to close connection: %w", err)
+			errs = append(errs, fmt.Errorf("failed to close connection: %w", err))
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Source) getAndFilterTables(ctx context.Context, db *sqlx.DB, database string) ([]string, error) {
