@@ -73,8 +73,14 @@
 //	cp test/chaos/child.go test/chaos/store.go test/chaos/doc.go /tmp/base/test/chaos/
 //	cp -r test/chaos/cmd /tmp/base/test/chaos/
 //	go -C /tmp/base build -tags chaos -o /tmp/base-child ./test/chaos/cmd/chaos-child
-//	MYSQL_CHAOS_BASE_CHILD=/tmp/base-child MYSQL_TEST_DSN=... \
+//	# the same for v0.7.1, into /tmp/pre-key-split-child
+//	MYSQL_CHAOS_BASE_CHILD=/tmp/base-child MYSQL_CHAOS_PRE_KEY_SPLIT_CHILD=/tmp/pre-key-split-child \
+//	  MYSQL_TEST_DSN=... \
 //	  go test -race -count=1 -tags chaos -run TestSIGKILL_UpgradeDowngrade ./test/chaos/
+//
+// The key-change sequences also run against v0.7.1, the last release that
+// delivered a key-changing update as one update (MYSQL_CHAOS_PRE_KEY_SPLIT_CHILD,
+// required whenever MYSQL_CHAOS_BASE_CHILD is set).
 //
 // While the base is 4676f45 (no release contains #228 yet), its source can
 // crash by itself ("concurrent map read and map write", about one sequence in

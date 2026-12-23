@@ -63,6 +63,29 @@ func preV4Child(t *testing.T) string {
 	return bin
 }
 
+// envPreKeySplitChild names a build of cmd/chaos-child from v0.7.1, the last
+// release before #283 (dbc1a69), which delivers a key-changing update as a
+// delete of the old key and a create of the new one. v0.7.1 delivers it as one
+// update keyed by the new key, and its positions inside that event do not know
+// the delete. The key-change sequences that cross this boundary (this build
+// resumed from v0.7.1's positions and the other way round) need a release from
+// before it. They used the latest release until v0.7.2, which contains #283,
+// became the latest release: from then on the "crossing" was a restart of the
+// same code, and the expectations written for v0.7.1 failed (#291).
+const envPreKeySplitChild = "MYSQL_CHAOS_PRE_KEY_SPLIT_CHILD"
+
+// preKeySplitChild returns the envPreKeySplitChild build. Its only caller runs
+// after the base child was found, so a missing build fails the test: in the
+// workflow the crossing sequences must not turn into skips that pass.
+func preKeySplitChild(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv(envPreKeySplitChild)
+	if bin == "" {
+		t.Fatalf("%s is set but %s is not; build v0.7.1's child as .github/workflows/chaos-upgrade.yml does", envBaseChild, envPreKeySplitChild)
+	}
+	return bin
+}
+
 // maxBaseDefects is how many sequences may be skipped because a child built
 // from the base crashed by itself before it parked. A base that crashes
 // more often than that is too broken to test an upgrade from.
@@ -100,14 +123,18 @@ func (s step) parkPoint() string {
 // (one rows event), row 10 alone, rows 11-13 in one statement, then one
 // statement that changes the key of rows 11-13 to 111-113 (one rows event).
 // This build delivers that as a delete of the old key and a create of the new
-// one per row (#282); the release as one update keyed by the new key.
+// one per row (#282), and so does every release from v0.7.2 (#283).
 //
-// The key-change sequences cross the release boundary at the new positions:
-// the release resumed from this build's position of a delete (idx -1 for the
-// event's first row, 0 for its second) must deliver the row again in full, as
-// its update, and this build resumed from the release's update of row 12 must
-// deliver the delete and create of row 13. Their exact record sequences are
-// known, so they are checked exactly.
+// The key-change sequences park inside that event twice. Against the latest
+// release they expect what this build alone delivers, so a resume inside a
+// key-change event in the same position format is checked exactly. The
+// pre-key-split sequences run v0.7.1 (envPreKeySplitChild), which delivers the
+// key change as one update keyed by the new key, and cross the release boundary
+// at the new positions: v0.7.1 resumed from this build's position of a delete
+// (idx -1 for the event's first row, 0 for its second) must deliver the row
+// again in full, as its update, and this build resumed from v0.7.1's update of
+// row 12 must deliver the delete and create of row 13. Their exact record
+// sequences are known, so they are checked exactly too.
 //
 // Checked for every sequence: no gap (invariant 3) and no row that was never
 // written. For an upgrade from positions the release wrote with a single
@@ -127,6 +154,7 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 	if baseChild == "" {
 		t.Skip(envBaseChild + " is not set; the nightly chaos-upgrade workflow builds it")
 	}
+	keySplitChild := preKeySplitChild(t)
 	db, err := sql.Open("mysql", testDSN())
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +180,9 @@ func TestSIGKILL_UpgradeDowngrade(t *testing.T) {
 			binFor := func(base bool) string {
 				if base {
 					baseRuns[h.run+1] = true // the run startBinary is about to start
+					if s.preKeySplit {
+						return keySplitChild
+					}
 					return baseChild
 				}
 				return ""
@@ -275,6 +306,9 @@ type upgradeSequence struct {
 	run0  bool // the run that stores row 1's position is the release
 	steps []step
 	exact bool
+	// preKeySplit runs the release's steps with v0.7.1's child
+	// (envPreKeySplitChild) instead of the latest release's.
+	preKeySplit bool
 	// want is every record, in order, for an exact sequence; nil means what
 	// this build alone delivers.
 	want []rec
@@ -290,43 +324,58 @@ func upgradeSequences(total int64) ([]upgradeSequence, []rec) {
 
 	var seqs []upgradeSequence
 	for _, a := range []int64{2, 5, 9, 10, 12} {
-		seqs = append(seqs, upgradeSequence{fmt.Sprintf("upgrade/release-at-%d", a), true, []step{{base: true, id: a}}, true, nil})
+		seqs = append(seqs, upgradeSequence{name: fmt.Sprintf("upgrade/release-at-%d", a), run0: true, steps: []step{{base: true, id: a}}, exact: true})
 	}
 	for _, ab := range [][2]int64{{3, 6}, {4, 9}, {5, 11}} {
 		a, b := ab[0], ab[1]
 		seqs = append(
 			seqs,
-			upgradeSequence{fmt.Sprintf("upgrade-after-release-resumed/%d-%d", a, b), true, []step{{base: true, id: a}, {base: true, id: b}}, false, nil},
-			upgradeSequence{fmt.Sprintf("downgrade/this-%d-release-%d", a, b), false, []step{{id: a}, {base: true, id: b}}, false, nil},
+			upgradeSequence{name: fmt.Sprintf("upgrade-after-release-resumed/%d-%d", a, b), run0: true, steps: []step{{base: true, id: a}, {base: true, id: b}}},
+			upgradeSequence{name: fmt.Sprintf("downgrade/this-%d-release-%d", a, b), steps: []step{{id: a}, {base: true, id: b}}},
 		)
 	}
-	seqs = append(
-		seqs,
-		// The release delivers rows 11 and 12 of the key change as updates and
+	// The same park points inside the key change, once against the latest
+	// release, which delivers what this build does (want nil, every exact check
+	// against thisOnly), and once against v0.7.1, which delivers one update per
+	// row keyed by the new key.
+	keyChange := []struct {
+		name  string
+		run0  bool
+		steps []step
+		// what the sequence delivers when the release is v0.7.1
+		preKeySplit []rec
+	}{
+		// v0.7.1 delivers rows 11 and 12 of the key change as updates and
 		// stops; this build resumes at row 13: its delete, then its create.
-		upgradeSequence{
+		{
 			"upgrade/release-at-key-change-112", true,
 			[]step{{base: true, id: 112}},
-			true,
 			append(slices.Clone(inserts), rec{111, "update"}, rec{112, "update"}, rec{13, "delete"}, rec{113, "create"}),
 		},
-		// This build stops right after the delete of row 11 (idx -1); the
-		// release delivers that row again in full, as an update, then the rest.
-		upgradeSequence{
+		// This build stops right after the delete of row 11 (idx -1); v0.7.1
+		// delivers that row again in full, as an update, then the rest.
+		{
 			"downgrade/this-at-delete-11-release-113", false,
 			[]step{{park: "store_del:11"}, {base: true, id: 113}},
-			true,
 			append(slices.Clone(inserts), rec{11, "delete"}, rec{111, "update"}, rec{112, "update"}, rec{113, "update"}),
 		},
 		// This build stops right after the delete of row 12 (idx 0, the event's
-		// second row); the release skips row 11 and delivers row 12 again.
-		upgradeSequence{
+		// second row); v0.7.1 skips row 11 and delivers row 12 again.
+		{
 			"downgrade/this-at-delete-12-release-113", false,
 			[]step{{park: "store_del:12"}, {base: true, id: 113}},
-			true,
 			append(slices.Clone(inserts), rec{11, "delete"}, rec{111, "create"}, rec{12, "delete"}, rec{112, "update"}, rec{113, "update"}),
 		},
-	)
+	}
+	for _, k := range keyChange {
+		seqs = append(seqs, upgradeSequence{name: k.name, run0: k.run0, steps: k.steps, exact: true})
+	}
+	for _, k := range keyChange {
+		seqs = append(seqs, upgradeSequence{
+			name: "pre-key-split/" + k.name, run0: k.run0, steps: k.steps, exact: true,
+			preKeySplit: true, want: k.preKeySplit,
+		})
+	}
 	return seqs, thisOnly
 }
 

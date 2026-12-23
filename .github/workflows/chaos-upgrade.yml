@@ -71,6 +71,27 @@ jobs:
             echo "::notice::latest release $tag predates the #158 fix; upgrading from $base instead"
           fi
           echo "upgrading from $base"
+          # The release behaviour the expectations depend on, by the change that
+          # introduced it. A new base that moves past one of these changes what
+          # the latest-release sequences see; say so here, by name.
+          for boundary in "b08574f #262 CDC positions name their server" \
+                          "d6d3a34 #265 position envelope v4, types.mode strict" \
+                          "dbc1a69 #283 key-changing update as delete + create"; do
+            change="${boundary%% *}"
+            if git merge-base --is-ancestor "$change" "$base"; then
+              echo "  $base contains ${boundary#* }"
+            else
+              echo "  $base does not contain ${boundary#* }"
+            fi
+          done
+          # The key-change sequences against the latest release expect a
+          # delete of the old key and a create of the new one (#283, #291). A
+          # base without it would fail them as "never delivered (invariant 3)",
+          # which reads as data loss; fail here instead.
+          if ! git merge-base --is-ancestor dbc1a69 "$base"; then
+            echo "::error::base $base does not contain dbc1a69 (#283); the latest-release key-change sequences expect it. Crossing from a release before it is covered by the pre-key-split child (v0.7.1)"
+            exit 1
+          fi
           echo "ref=$base" >> "$GITHUB_OUTPUT"
 
       # The child is built from the base's source with this harness copied
@@ -107,8 +128,28 @@ jobs:
           cp -r test/chaos/cmd "$RUNNER_TEMP/pre-v4/test/chaos/"
           go -C "$RUNNER_TEMP/pre-v4" build -tags chaos -o "$RUNNER_TEMP/pre-v4-child" ./test/chaos/cmd/chaos-child
 
+      # The key-change crossing sequences need a release from before #283
+      # (dbc1a69), which delivers a key-changing update as a delete plus a
+      # create. The latest release stopped being one at v0.7.2 (#291), so they
+      # run against v0.7.1, pinned. The check refuses a pin that contains the
+      # change: the crossing would be a restart of the same behaviour, and the
+      # v0.7.1 expectations would fail as invariant-3 messages.
+      - name: Build the pre-key-split release's child
+        run: |
+          pre_key_split=v0.7.1
+          if git merge-base --is-ancestor dbc1a69 "$pre_key_split"; then
+            echo "::error::$pre_key_split contains dbc1a69 (#283); it is not a release from before the key-change split"
+            exit 1
+          fi
+          git worktree add "$RUNNER_TEMP/pre-key-split" "$pre_key_split"
+          mkdir -p "$RUNNER_TEMP/pre-key-split/test/chaos"
+          cp test/chaos/child.go test/chaos/store.go test/chaos/doc.go "$RUNNER_TEMP/pre-key-split/test/chaos/"
+          cp -r test/chaos/cmd "$RUNNER_TEMP/pre-key-split/test/chaos/"
+          go -C "$RUNNER_TEMP/pre-key-split" build -tags chaos -o "$RUNNER_TEMP/pre-key-split-child" ./test/chaos/cmd/chaos-child
+
       - name: Upgrade and downgrade
         env:
           MYSQL_CHAOS_BASE_CHILD: ${{ runner.temp }}/base-child
           MYSQL_CHAOS_PRE_V4_CHILD: ${{ runner.temp }}/pre-v4-child
+          MYSQL_CHAOS_PRE_KEY_SPLIT_CHILD: ${{ runner.temp }}/pre-key-split-child
         run: go test -v -race -count=1 -timeout 20m -tags chaos -run 'TestSIGKILL_(Upgrade|TypesStrictPositionRefused)' ./test/chaos/
