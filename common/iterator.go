@@ -28,4 +28,4 @@ type Iterator interface {
 	Teardown(context.Context) error
 }
 
-var _ Iterator = (sdk.Source)(nil)
+var _ Iterator = sdk.Source(nil)

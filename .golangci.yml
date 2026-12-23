@@ -67,6 +67,10 @@ linters:
     - wrapcheck
     - zerologlint
   settings:
+    dupword:
+      # SQL in tests repeats NULL as a value (VALUES (1, NULL, NULL, ...)).
+      ignore:
+        - "NULL,"
     exhaustive:
       default-signifies-exhaustive: true
     gocyclo:
